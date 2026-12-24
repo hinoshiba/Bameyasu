@@ -2,6 +2,37 @@ import XCTest
 @testable import Bameyasu
 
 final class AssessmentEngineTests: XCTestCase {
+    func testSoundWindowMatchesReferenceAcrossEvictionsAndClipping() throws {
+        var window = SoundLevelWindow()
+        var levels: [Double] = []
+        for index in 0..<125 {
+            let dbfs = Double((index * 17) % 150 - 130)
+            let reading = window.append(dbfs: dbfs, trim: 4)
+            levels.append(min(120, max(20, dbfs + 104)))
+            let tail = levels.suffix(40)
+            let expected = 10 * log10(tail.map { pow(10, $0 / 10) }.reduce(0, +) / Double(tail.count))
+            let variation = tail.map { abs($0 - expected) }.reduce(0, +) / Double(tail.count)
+            XCTAssertEqual(try XCTUnwrap(reading.estimatedDBA), expected, accuracy: 1e-10)
+            XCTAssertEqual(reading.variation, variation, accuracy: 1e-10)
+            XCTAssertEqual(reading.rawDBFS, dbfs)
+        }
+    }
+
+    func testSoundAnalyzerHandlesEmptyBuffersAndKeepsFilterStatePerTap() throws {
+        let plain = SoundAnalyzer(sampleRate: 44_100)
+        let weighted = SoundAnalyzer(sampleRate: 48_000)
+        let empty: [Float] = []
+        XCTAssertNil(empty.withUnsafeBufferPointer(plain.level))
+        let sample: [Float] = [0.5]
+        let silence: [Float] = [0]
+        XCTAssertEqual(try XCTUnwrap(sample.withUnsafeBufferPointer(plain.level)), 20 * log10(0.5), accuracy: 1e-10)
+        XCTAssertEqual(try XCTUnwrap(sample.withUnsafeBufferPointer(weighted.level)),
+                       20 * log10(0.5 * 0.2343017923), accuracy: 1e-10)
+        XCTAssertGreaterThan(try XCTUnwrap(silence.withUnsafeBufferPointer(weighted.level)), -140)
+        let fresh = SoundAnalyzer(sampleRate: 48_000)
+        XCTAssertEqual(silence.withUnsafeBufferPointer(fresh.level), -140)
+    }
+
     func testLightAtMinimumGuidelineGetsFullIlluminationScore() {
         let result = AssessmentEngine.lightResult(lux: 300, contrastRatio: 1.5)
         XCTAssertEqual(result.score, 100)
