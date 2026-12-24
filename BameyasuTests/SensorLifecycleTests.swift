@@ -1,0 +1,174 @@
+import CoreVideo
+import XCTest
+@testable import Bameyasu
+
+final class SensorLifecycleTests: XCTestCase {
+    func testMotionWindowMatchesReferenceBeforeAndAfterEviction() {
+        var window = MotionWindow()
+        var history: [Double] = []
+        for index in 0..<1310 {
+            let sample = index % 401 == 0 ? 4.0 : Double(index % 41) * 1e-10
+            history.append(sample)
+            let trailing = history.suffix(300)
+            let expected = sqrt(trailing.reduce(0, +) / Double(trailing.count))
+            XCTAssertEqual(window.append(squared: sample), expected)
+        }
+    }
+
+    func testPaddedLumaRowsAndSmallImagesMatchReference() throws {
+        for (width, height) in [(2, 2), (6, 12), (34, 28), (192, 144), (320, 240), (638, 464)] {
+            var buffer: CVPixelBuffer?
+            let result = CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                [kCVPixelBufferBytesPerRowAlignmentKey: 128] as CFDictionary, &buffer
+            )
+            XCTAssertEqual(result, kCVReturnSuccess)
+            let image = try XCTUnwrap(buffer)
+            let expected = try populateTestLuma(image, width: width, height: height)
+            XCTAssertEqual(try XCTUnwrap(LightContrast.ratio(pixelBuffer: image)), expected)
+        }
+    }
+
+    func testNonPlanarFrameIsNotPublishedAsAValidMeasurement() throws {
+        var buffer: CVPixelBuffer?
+        let result = CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer)
+        XCTAssertEqual(result, kCVReturnSuccess)
+        XCTAssertNil(LightContrast.ratio(pixelBuffer: try XCTUnwrap(buffer)))
+    }
+
+    private func populateTestLuma(_ image: CVPixelBuffer, width: Int, height: Int) throws -> Double {
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(image, []), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(image, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(image, 0))
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        for y in 0..<height {
+            for x in 0..<stride {
+                bytes[y * stride + x] = x < width ? UInt8((x + y * 2) % 251) : 255
+            }
+        }
+        var averages: [Double] = []
+        for fy in [0.2, 0.5, 0.8] {
+            for fx in [0.2, 0.5, 0.8] {
+                let radius = max(2, min(width, height) / 40)
+                let x = Int(Double(width) * fx)
+                let y = Int(Double(height) * fy)
+                var values: [Double] = []
+                for row in max(0, y - radius)..<min(height, y + radius) {
+                    for col in max(0, x - radius)..<min(width, x + radius) {
+                        values.append(Double((col + row * 2) % 251))
+                    }
+                }
+                averages.append(values.reduce(0, +) / Double(values.count))
+            }
+        }
+        return try XCTUnwrap(averages.max()) / max(12, XCTUnwrap(averages.min()))
+    }
+
+    @MainActor
+    func testLateDenialAfterCancellationCannotAdvanceOrStopTheNextMeasurement() async throws {
+        let firstRequest = expectation(description: "initial permission")
+        let secondRequest = expectation(description: "retry permission")
+        let permission = PendingPermission(notifications: [firstRequest, secondRequest])
+        let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: permission.request))
+        coordinator.begin()
+        coordinator.measureCurrent()
+        let previous = try XCTUnwrap(coordinator.measurementTask)
+        await fulfillment(of: [firstRequest], timeout: 3)
+        coordinator.cancel()
+        coordinator.measureCurrent()
+        let current = try XCTUnwrap(coordinator.measurementTask)
+        await fulfillment(of: [secondRequest], timeout: 3)
+
+        try permission.resolveFirst(granted: false)
+        await previous.value
+        XCTAssertTrue(coordinator.isMeasuring)
+        XCTAssertEqual(coordinator.stage, .light)
+        XCTAssertTrue(coordinator.results.isEmpty)
+        XCTAssertNil(coordinator.presentedError)
+
+        try permission.resolveFirst(granted: false)
+        await current.value
+        XCTAssertFalse(coordinator.isMeasuring)
+        XCTAssertEqual(coordinator.stage, .noise)
+        XCTAssertEqual(coordinator.results.map(\.kind), [.light])
+        XCTAssertNotNil(coordinator.presentedError)
+        XCTAssertNil(coordinator.measurementTask)
+    }
+
+    @MainActor
+    func testLatePermissionGrantsDoNotReactivateStoppedCameraOrMicrophone() async throws {
+        let cameraRequest = expectation(description: "camera permission")
+        let micRequest = expectation(description: "microphone permission")
+        let cameraPermission = PendingPermission(notifications: [cameraRequest])
+        let micPermission = PendingPermission(notifications: [micRequest])
+        let camera = LightMeter(requestAccess: cameraPermission.request)
+        let microphone = SoundMeter(requestAccess: micPermission.request)
+        let cameraStart = Task { try await camera.start() }
+        let micStart = Task { try await microphone.start(calibrationTrim: 0) }
+        await fulfillment(of: [cameraRequest, micRequest], timeout: 3)
+        camera.stop()
+        microphone.stop()
+        try cameraPermission.resolveFirst(granted: true)
+        try micPermission.resolveFirst(granted: true)
+        for start in [cameraStart, micStart] {
+            do {
+                try await start.value
+                XCTFail("A cancelled start must not succeed")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+        }
+        XCTAssertFalse(camera.isRunning)
+        XCTAssertEqual(camera.reading, .empty)
+        XCTAssertFalse(microphone.isRunning)
+        XCTAssertEqual(microphone.reading, .empty)
+    }
+
+    @MainActor
+    func testImmediateSkipAndSecondTapCannotRaceWithStartup() async throws {
+        let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: { false }))
+        coordinator.begin()
+        coordinator.measureCurrent()
+        XCTAssertTrue(coordinator.isMeasuring)
+        coordinator.skipCurrent()
+        XCTAssertEqual(coordinator.stage, .light)
+        coordinator.measureCurrent()
+        let task = try XCTUnwrap(coordinator.measurementTask)
+        coordinator.cancel()
+        await task.value
+        XCTAssertTrue(coordinator.results.isEmpty)
+        XCTAssertEqual(coordinator.stage, .light)
+        XCTAssertFalse(coordinator.isMeasuring)
+        XCTAssertEqual(coordinator.secondsRemaining, 0)
+        XCTAssertNil(coordinator.presentedError)
+    }
+}
+
+/// Resolve permission requests out of band, without accessing real sensors.
+@MainActor
+private final class PendingPermission {
+    private var requests: [CheckedContinuation<Bool, Never>] = []
+    private var notifications: [XCTestExpectation]
+
+    init(notifications: [XCTestExpectation]) {
+        self.notifications = notifications
+    }
+
+    func request() async -> Bool {
+        guard !notifications.isEmpty else {
+            XCTFail("Unexpected permission request")
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            requests.append(continuation)
+            notifications.removeFirst().fulfill()
+        }
+    }
+
+    func resolveFirst(granted: Bool) throws {
+        let request = try XCTUnwrap(requests.first)
+        requests.removeFirst()
+        request.resume(returning: granted)
+    }
+}
