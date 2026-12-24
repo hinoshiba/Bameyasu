@@ -14,7 +14,9 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         header
 
-                        if let latest = history.assessments.first {
+                        if !history.isLoaded {
+                            HistoryUnavailableView()
+                        } else if let latest = history.assessments.first {
                             latestCard(latest)
                             if let recommendation = latest.recommendations.first {
                                 recommendationCard(recommendation)
@@ -64,7 +66,6 @@ struct HomeView: View {
             .sheet(isPresented: $showingScan) {
                 GuidedScanView { assessment in
                     history.add(assessment)
-                    showingScan = false
                 }
             }
             .sheet(isPresented: $showingSettings) {
