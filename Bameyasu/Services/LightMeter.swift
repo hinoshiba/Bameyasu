@@ -29,103 +29,73 @@ enum SensorStartError: LocalizedError {
 }
 
 @MainActor
-final class LightMeter: NSObject, ObservableObject {
+final class LightMeter: ObservableObject {
     @Published private(set) var reading = LightReading.empty
     @Published private(set) var isRunning = false
 
-    nonisolated(unsafe) private let captureSession = AVCaptureSession()
-    private let sessionQueue = DispatchQueue(label: "com.hinoshiba.bameyasu.camera.session")
-    private let sampleQueue = DispatchQueue(label: "com.hinoshiba.bameyasu.camera.samples", qos: .userInitiated)
-    private var camera: AVCaptureDevice?
+    private let session = CameraSession()
+    private var generation: UInt64 = 0
     private var recentLux: [Double] = []
-    nonisolated(unsafe) private var configured = false
+    private let requestAccess: @MainActor () async -> Bool
+
+    init(requestAccess: @escaping @MainActor () async -> Bool = {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .video)
+        default: return false
+        }
+    }) {
+        self.requestAccess = requestAccess
+    }
 
     func start() async throws {
-        let granted: Bool
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            granted = true
-        case .notDetermined:
-            granted = await AVCaptureDevice.requestAccess(for: .video)
-        default:
-            granted = false
-        }
-
+        guard !isRunning else { return }
+        try Task.checkCancellation()
+        generation &+= 1
+        let current = generation
+        let granted = await requestAccess()
+        try Task.checkCancellation()
+        guard generation == current else { throw CancellationError() }
         guard granted else { throw SensorStartError.permissionDenied }
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw SensorStartError.hardwareUnavailable
         }
 
-        camera = device
         reading = .empty
         recentLux.removeAll(keepingCapacity: true)
 
-        let didStart = await withCheckedContinuation { continuation in
-            sessionQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: false)
-                    return
-                }
-
-                if !self.configured {
-                    self.configured = self.configureSession(device: device)
-                }
-                guard self.configured else {
-                    continuation.resume(returning: false)
-                    return
-                }
-
-                if !self.captureSession.isRunning {
-                    self.captureSession.startRunning()
-                }
-                continuation.resume(returning: self.captureSession.isRunning)
-            }
+        // Each run has its own receiver. Even a late callback already queued on
+        // the main actor cannot publish a reading from a previous measurement.
+        let didStart = await session.start(device: device) { [weak self] contrast in
+            guard let self, self.isRunning, self.generation == current,
+                  let lux = Self.estimatedLux(device: device) else { return }
+            self.record(lux: lux, contrast: contrast)
         }
-
+        guard generation == current else { throw CancellationError() }
+        if Task.isCancelled {
+            stop()
+            throw CancellationError()
+        }
         guard didStart else { throw SensorStartError.configurationFailed }
         isRunning = true
     }
 
     func stop() {
+        generation &+= 1
         isRunning = false
-        sessionQueue.async { [captureSession] in
-            if captureSession.isRunning {
-                captureSession.stopRunning()
-            }
-        }
+        session.stop()
     }
 
-    private nonisolated func configureSession(device: AVCaptureDevice) -> Bool {
-        captureSession.beginConfiguration()
-        defer { captureSession.commitConfiguration() }
-        captureSession.sessionPreset = .low
-
-        do {
-            let input = try AVCaptureDeviceInput(device: device)
-            guard captureSession.canAddInput(input) else { return false }
-            captureSession.addInput(input)
-
-            let output = AVCaptureVideoDataOutput()
-            output.alwaysDiscardsLateVideoFrames = true
-            output.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            ]
-            output.setSampleBufferDelegate(self, queue: sampleQueue)
-            guard captureSession.canAddOutput(output) else { return false }
-            captureSession.addOutput(output)
-
-            try device.lockForConfiguration()
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            device.unlockForConfiguration()
-            return true
-        } catch {
-            return false
-        }
+    private func record(lux: Double, contrast: Double) {
+        recentLux.append(lux)
+        if recentLux.count > 20 { recentLux.removeFirst() }
+        let average = recentLux.reduce(0, +) / Double(recentLux.count)
+        let spread = recentLux.reduce(0) { $0 + abs($1 - average) } / Double(recentLux.count)
+        reading = LightReading(
+            estimatedLux: average,
+            contrastRatio: contrast,
+            isStable: recentLux.count >= 8 && spread / max(average, 1) < 0.15
+        )
     }
 
     private static func estimatedLux(device: AVCaptureDevice) -> Double? {
@@ -139,66 +109,143 @@ final class LightMeter: NSObject, ObservableObject {
         let ev100 = log2((aperture * aperture) / seconds) - log2(iso / 100)
         return min(200_000, max(1, 2.5 * pow(2, ev100)))
     }
+}
 
-    private nonisolated static func contrastRatio(pixelBuffer: CVPixelBuffer) -> Double {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+/// Session configuration, start, stop and receiver lifetime are serialized on
+/// sessionQueue. Sample buffers only enter the separate sample delegate queue.
+private final class CameraSession: @unchecked Sendable {
+    private let captureSession = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.hinoshiba.bameyasu.camera.session")
+    private let sampleQueue = DispatchQueue(label: "com.hinoshiba.bameyasu.camera.samples", qos: .userInitiated)
+    private var output: AVCaptureVideoDataOutput?
+    private var receiver: LightSampleReceiver?
 
-        guard CVPixelBufferGetPlaneCount(pixelBuffer) > 0,
-              let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return 1 }
-
-        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-        let bytes = base.assumingMemoryBound(to: UInt8.self)
-        let positions: [(Double, Double)] = [
-            (0.2, 0.2), (0.5, 0.2), (0.8, 0.2),
-            (0.2, 0.5), (0.5, 0.5), (0.8, 0.5),
-            (0.2, 0.8), (0.5, 0.8), (0.8, 0.8)
-        ]
-
-        let values = positions.map { xFraction, yFraction -> Double in
-            let centerX = Int(Double(width) * xFraction)
-            let centerY = Int(Double(height) * yFraction)
-            let radius = max(2, min(width, height) / 40)
-            var sum = 0
-            var count = 0
-
-            for y in max(0, centerY - radius)..<min(height, centerY + radius) {
-                for x in max(0, centerX - radius)..<min(width, centerX + radius) {
-                    sum += Int(bytes[y * rowBytes + x])
-                    count += 1
+    // Enqueue the start on the same actor that requests a stop. An executor
+    // hop before enqueueing could otherwise let stop overtake a pending start.
+    @MainActor
+    func start(
+        device: AVCaptureDevice,
+        receive: @escaping @MainActor @Sendable (Double) -> Void
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { [self] in
+                if output == nil { configureSession(device: device) }
+                guard let output else {
+                    continuation.resume(returning: false)
+                    return
                 }
+                let next = LightSampleReceiver(receive: receive)
+                output.setSampleBufferDelegate(next, queue: sampleQueue)
+                receiver = next
+                if !captureSession.isRunning { captureSession.startRunning() }
+                let running = captureSession.isRunning
+                if !running { detachReceiver() }
+                continuation.resume(returning: running)
             }
-            return Double(sum) / Double(max(count, 1))
         }
+    }
 
-        guard let minimum = values.min(), let maximum = values.max() else { return 1 }
-        return maximum / max(12, minimum)
+    @MainActor
+    func stop() {
+        sessionQueue.async { [self] in
+            detachReceiver()
+            if captureSession.isRunning { captureSession.stopRunning() }
+        }
+    }
+
+    private func detachReceiver() {
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        receiver = nil
+    }
+
+    private func configureSession(device: AVCaptureDevice) {
+        captureSession.beginConfiguration()
+        defer { captureSession.commitConfiguration() }
+        captureSession.sessionPreset = .low
+        guard let input = try? AVCaptureDeviceInput(device: device),
+              captureSession.canAddInput(input) else { return }
+        captureSession.addInput(input)
+        let candidate = AVCaptureVideoDataOutput()
+        candidate.alwaysDiscardsLateVideoFrames = true
+        candidate.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ]
+        guard captureSession.canAddOutput(candidate) else {
+            captureSession.removeInput(input)
+            return
+        }
+        captureSession.addOutput(candidate)
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            output = candidate
+        } catch {
+            // Leave no partial graph behind for a retry.
+            captureSession.removeOutput(candidate)
+            captureSession.removeInput(input)
+        }
     }
 }
 
-extension LightMeter: AVCaptureVideoDataOutputSampleBufferDelegate {
-    nonisolated func captureOutput(
+private final class LightSampleReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let receive: @MainActor @Sendable (Double) -> Void
+
+    init(receive: @escaping @MainActor @Sendable (Double) -> Void) {
+        self.receive = receive
+    }
+
+    func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let contrast = Self.contrastRatio(pixelBuffer: pixelBuffer)
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let contrast = LightContrast.ratio(pixelBuffer: pixelBuffer) else { return }
+        Task { @MainActor [receive] in receive(contrast) }
+    }
+}
 
-        Task { @MainActor [weak self] in
-            guard let self, let camera = self.camera, let lux = Self.estimatedLux(device: camera) else { return }
-            self.recentLux.append(lux)
-            if self.recentLux.count > 20 { self.recentLux.removeFirst() }
+enum LightContrast {
+    static func ratio(pixelBuffer: CVPixelBuffer) -> Double? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-            let average = self.recentLux.reduce(0, +) / Double(self.recentLux.count)
-            let spread = self.recentLux.map { abs($0 - average) }.reduce(0, +) / Double(self.recentLux.count)
-            self.reading = LightReading(
-                estimatedLux: average,
-                contrastRatio: contrast,
-                isStable: self.recentLux.count >= 8 && spread / max(average, 1) < 0.15
-            )
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferGetPlaneCount(pixelBuffer) > 0,
+              let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard width > 0, height > 0, rowBytes >= width else { return nil }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let radius = max(2, min(width, height) / 40)
+        let fractions = [0.2, 0.5, 0.8]
+        var minimum = Double.infinity
+        var maximum = 0.0
+        for yFraction in fractions {
+            let y = Int(Double(height) * yFraction)
+            let rows = max(0, y - radius)..<min(height, y + radius)
+            for xFraction in fractions {
+                let x = Int(Double(width) * xFraction)
+                let columns = max(0, x - radius)..<min(width, x + radius)
+                var sum = 0
+                for row in rows {
+                    let pixels = bytes + row * rowBytes
+                    for column in columns {
+                        sum += Int(pixels[column])
+                    }
+                }
+                let average = Double(sum) / Double(rows.count * columns.count)
+                minimum = min(minimum, average)
+                maximum = max(maximum, average)
+            }
         }
+        return maximum / max(12, minimum)
     }
 }

@@ -21,12 +21,16 @@ final class MotionMeter: ObservableObject {
         queue.maxConcurrentOperationCount = 1
         return queue
     }()
-    private var squaredAcceleration: [Double] = []
+    private var samples = MotionWindow()
+    private var generation: UInt64 = 0
 
     func start() throws {
+        guard !isRunning else { return }
         guard manager.isDeviceMotionAvailable else { throw SensorStartError.hardwareUnavailable }
         reading = .empty
-        squaredAcceleration.removeAll(keepingCapacity: true)
+        samples = MotionWindow()
+        generation &+= 1
+        let current = generation
         manager.deviceMotionUpdateInterval = 1.0 / 30.0
         manager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: queue) { [weak self] motion, _ in
             guard let motion else { return }
@@ -36,18 +40,35 @@ final class MotionMeter: ObservableObject {
             let tilt = acos(gravityZ) * 180 / .pi
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.squaredAcceleration.append(squared)
-                if self.squaredAcceleration.count > 300 { self.squaredAcceleration.removeFirst() }
-                let mean = self.squaredAcceleration.reduce(0, +) / Double(self.squaredAcceleration.count)
-                self.reading = MotionReading(vibrationRMS: sqrt(mean), tiltDegrees: tilt)
+                guard let self, self.isRunning, self.generation == current else { return }
+                self.reading = MotionReading(vibrationRMS: self.samples.append(squared: squared), tiltDegrees: tilt)
             }
         }
         isRunning = true
     }
 
     func stop() {
+        generation &+= 1
+        guard isRunning else { return }
         manager.stopDeviceMotionUpdates()
         isRunning = false
+    }
+}
+
+struct MotionWindow {
+    private var squaredAcceleration: [Double] = []
+    private var sum = 0.0
+
+    mutating func append(squared: Double) -> Double {
+        // An eight-second reading at 30 Hz normally never fills the window.
+        // On overrun, retain the original chronological summation order so
+        // rounding at a score boundary cannot change the assessment.
+        if squaredAcceleration.count == 300 {
+            squaredAcceleration.removeFirst()
+            sum = squaredAcceleration.reduce(0, +)
+        }
+        squaredAcceleration.append(squared)
+        sum += squared
+        return sqrt(sum / Double(squaredAcceleration.count))
     }
 }

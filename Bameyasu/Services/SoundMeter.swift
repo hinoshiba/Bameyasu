@@ -18,17 +18,27 @@ final class SoundMeter: ObservableObject {
     private var levels = SoundLevelWindow()
     private var generation: UInt64 = 0
 
-    func start(calibrationTrim: Double) async throws {
-        let granted = await withCheckedContinuation { continuation in
+    private let requestAccess: @MainActor () async -> Bool
+
+    init(requestAccess: @escaping @MainActor () async -> Bool = {
+        await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in
                 continuation.resume(returning: granted)
             }
         }
-        guard granted else { throw SensorStartError.permissionDenied }
+    }) {
+        self.requestAccess = requestAccess
+    }
 
+    func start(calibrationTrim: Double) async throws {
+        guard !isRunning else { return }
         try Task.checkCancellation()
         generation &+= 1
         let currentGeneration = generation
+        let granted = await requestAccess()
+        try Task.checkCancellation()
+        guard generation == currentGeneration else { throw CancellationError() }
+        guard granted else { throw SensorStartError.permissionDenied }
         reading = .empty
         levels = SoundLevelWindow()
 
@@ -77,6 +87,7 @@ final class SoundMeter: ObservableObject {
     }
 
     func stop() {
+        generation &+= 1
         guard isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()

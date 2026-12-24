@@ -41,11 +41,20 @@ final class ScanCoordinator: ObservableObject {
     @Published private(set) var assessment: EnvironmentAssessment?
     @Published var presentedError: String?
 
-    let lightMeter = LightMeter()
+    let lightMeter: LightMeter
     let soundMeter = SoundMeter()
     let motionMeter = MotionMeter()
 
-    private var measurementTask: Task<Void, Never>?
+    private(set) var measurementTask: Task<Void, Never>?
+    private var measurementID: UInt64 = 0
+
+    init(lightMeter: LightMeter) {
+        self.lightMeter = lightMeter
+    }
+
+    convenience init() {
+        self.init(lightMeter: LightMeter())
+    }
 
     var progress: Double {
         let measuredStages: [Stage] = [.light, .noise, .stability, .ergonomics]
@@ -63,10 +72,15 @@ final class ScanCoordinator: ObservableObject {
     }
 
     func measureCurrent() {
-        guard !isMeasuring else { return }
-        measurementTask?.cancel()
+        guard !isMeasuring, stage == .light || stage == .noise || stage == .stability else { return }
+        // Claim the stage before scheduling work. A second tap or a skip in
+        // the same turn must not start a different sensor.
+        isMeasuring = true
+        secondsRemaining = duration(for: stage)
+        measurementID &+= 1
+        let id = measurementID
         measurementTask = Task { [weak self] in
-            await self?.runMeasurement()
+            await self?.runMeasurement(id: id)
         }
     }
 
@@ -92,23 +106,33 @@ final class ScanCoordinator: ObservableObject {
     }
 
     func cancel() {
+        measurementID &+= 1
         measurementTask?.cancel()
         measurementTask = nil
         isMeasuring = false
+        secondsRemaining = 0
         lightMeter.stop()
         soundMeter.stop()
         motionMeter.stop()
     }
 
-    private func runMeasurement() async {
-        isMeasuring = true
-        defer { isMeasuring = false }
+    private func runMeasurement(id: UInt64) async {
+        guard measurementID == id else { return }
+        defer {
+            if measurementID == id {
+                measurementTask = nil
+                isMeasuring = false
+                secondsRemaining = 0
+            }
+        }
 
         do {
+            try Task.checkCancellation()
             switch stage {
             case .light:
                 try await lightMeter.start()
-                try await countDown(seconds: duration(for: .light))
+                try await countDown()
+                try Task.checkCancellation()
                 let reading = lightMeter.reading
                 lightMeter.stop()
                 if let lux = reading.estimatedLux {
@@ -123,7 +147,8 @@ final class ScanCoordinator: ObservableObject {
                 let defaults = UserDefaults.standard
                 let trim = defaults.double(forKey: "soundCalibrationTrim")
                 try await soundMeter.start(calibrationTrim: trim)
-                try await countDown(seconds: duration(for: .noise))
+                try await countDown()
+                try Task.checkCancellation()
                 let reading = soundMeter.reading
                 soundMeter.stop()
                 if let decibels = reading.estimatedDBA {
@@ -139,7 +164,8 @@ final class ScanCoordinator: ObservableObject {
                 }
             case .stability:
                 try motionMeter.start()
-                try await countDown(seconds: duration(for: .stability))
+                try await countDown()
+                try Task.checkCancellation()
                 let reading = motionMeter.reading
                 motionMeter.stop()
                 if let vibration = reading.vibrationRMS {
@@ -157,10 +183,12 @@ final class ScanCoordinator: ObservableObject {
                 return
             }
             advance()
-        } catch is CancellationError {
-            cancel()
         } catch {
+            // A cancelled permission request may complete after the user
+            // starts again. Only the owning task may stop or advance a stage.
+            guard measurementID == id else { return }
             stopActiveSensor()
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             let kind: MetricKind?
             switch stage {
             case .light: kind = .light
@@ -176,11 +204,11 @@ final class ScanCoordinator: ObservableObject {
         }
     }
 
-    private func countDown(seconds: Int) async throws {
-        secondsRemaining = seconds
+    private func countDown() async throws {
+        try Task.checkCancellation()
         while secondsRemaining > 0 {
-            try Task.checkCancellation()
             try await Task.sleep(for: .seconds(1))
+            try Task.checkCancellation()
             secondsRemaining -= 1
         }
     }
