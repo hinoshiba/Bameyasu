@@ -3,12 +3,18 @@ import SwiftUI
 
 struct HistoryView: View {
     @EnvironmentObject private var history: HistoryStore
+    @State private var deleteFailed = false
 
     var body: some View {
         NavigationStack {
             ZStack {
                 WorkspaceBackground()
-                if history.assessments.isEmpty {
+                if !history.isLoaded {
+                    ScrollView {
+                        HistoryUnavailableView()
+                            .padding()
+                    }
+                } else if history.assessments.isEmpty {
                     ContentUnavailableView {
                         Label(L10n.text("まだ記録がありません", "No history yet"), systemImage: "chart.xyaxis.line")
                     } description: {
@@ -48,13 +54,20 @@ struct HistoryView: View {
                                     }
                                 }
                             }
-                            .onDelete(perform: history.delete)
+                            .onDelete { offsets in
+                                deleteFailed = !history.delete(at: offsets)
+                            }
                         }
                     }
                     .scrollContentBackground(.hidden)
                 }
             }
             .navigationTitle(L10n.text("記録", "History"))
+            .alert(L10n.text("記録を削除できませんでした", "Couldn’t delete this check"), isPresented: $deleteFailed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(L10n.text("記録は変更されていません。もう一度お試しください。", "History is unchanged. Please try again."))
+            }
         }
     }
 
@@ -121,5 +134,29 @@ private struct HistoryDetailView: View {
         }
         .navigationTitle(L10n.text("チェック結果", "Check result"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct HistoryUnavailableView: View {
+    @EnvironmentObject private var history: HistoryStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(L10n.text("記録を読み込めません", "History unavailable"), systemImage: "exclamationmark.triangle")
+                .font(.headline)
+            Text(history.loadState == .unrecognizedFormat
+                ? L10n.text(
+                    "記録の形式を認識できません。元の記録はそのままです。新しい結果は共有できますが、保存はできません。設定の「サポート」からお問い合わせください。",
+                    "The history format is unrecognized. Your records are unchanged. You can share new results, but saving is unavailable. For help, open Support in Settings."
+                )
+                : L10n.text(
+                    "記録を読み込むまで新しい結果は保存できません。端末のロックを解除してから再読み込みしてください。",
+                    "New checks can’t be saved until your history loads. Unlock your device and reload."
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            Button(L10n.text("再読み込み", "Reload")) { history.loadIfNeeded() }
+                .buttonStyle(.bordered)
+        }
+        .workspaceCard()
     }
 }

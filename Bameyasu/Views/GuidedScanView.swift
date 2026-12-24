@@ -4,7 +4,8 @@ struct GuidedScanView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = ScanCoordinator()
-    let completed: (EnvironmentAssessment) -> Void
+    @State private var saveFailed = false
+    let completed: (EnvironmentAssessment) -> Bool
 
     var body: some View {
         NavigationStack {
@@ -22,7 +23,11 @@ struct GuidedScanView: View {
                     case .result:
                         if let assessment = coordinator.assessment {
                             AssessmentResultView(assessment: assessment) {
-                                completed(assessment)
+                                if completed(assessment) {
+                                    dismiss()
+                                } else {
+                                    saveFailed = true
+                                }
                             }
                         }
                     }
@@ -50,6 +55,15 @@ struct GuidedScanView: View {
                 Button("OK", role: .cancel) { coordinator.presentedError = nil }
             } message: {
                 Text(coordinator.presentedError ?? "")
+            }
+            .alert(L10n.text("記録を保存できませんでした", "Couldn’t save this check"), isPresented: $saveFailed) {
+                Button(L10n.text("結果に戻る", "Back to results"), role: .cancel) {}
+                Button(L10n.text("保存せず閉じる", "Close without saving"), role: .destructive) { dismiss() }
+            } message: {
+                Text(L10n.text(
+                    "これまでの記録は変更されていません。結果に戻って、もう一度保存できます。繰り返し失敗するときは設定の「サポート」をご確認ください。",
+                    "Previous checks are unchanged. Return to the results to try again. If saving keeps failing, open Support in Settings."
+                ))
             }
             .onDisappear { coordinator.cancel() }
             .onChange(of: scenePhase) { _, phase in

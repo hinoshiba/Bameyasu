@@ -1,0 +1,147 @@
+import Foundation
+import XCTest
+@testable import Bameyasu
+
+final class HistoryStoreTests: XCTestCase {
+    private func temporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func assessment(_ index: Int) -> EnvironmentAssessment {
+        EnvironmentAssessment(
+            measuredAt: Date(timeIntervalSince1970: TimeInterval(1_700_000_000 + index)),
+            score: 50, metrics: [], recommendations: [], checks: []
+        )
+    }
+
+    @MainActor
+    func testUnreadableHistoryIsPreservedWhenSavingAnotherCheck() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let previous = Data("unreadable history fixture".utf8)
+        try previous.write(to: url)
+        let store = HistoryStore(directory: directory)
+        XCTAssertFalse(store.add(assessment(1)))
+        XCTAssertTrue(store.assessments.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), previous)
+        XCTAssertFalse(store.isLoaded)
+        XCTAssertEqual(store.loadState, .unrecognizedFormat)
+
+        // Restoring access to the original file must not lose its existing records.
+        let first = assessment(0)
+        try writeLegacyHistory([first], at: url)
+        store.loadIfNeeded()
+        XCTAssertTrue(store.isLoaded)
+        XCTAssertEqual(store.assessments, [first])
+        let next = assessment(2)
+        XCTAssertTrue(store.add(next))
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [next, first])
+    }
+
+    @MainActor
+    func testFailedSaveOrDeleteCannotChangeTheVisibleHistory() throws {
+        let directory = try temporaryDirectory()
+        let store = HistoryStore(directory: directory)
+        let first = assessment(0)
+        XCTAssertTrue(store.add(first))
+        let url = directory.appendingPathComponent("assessments.json")
+        let backup = directory.appendingPathComponent("original.json")
+        try FileManager.default.moveItem(at: url, to: backup)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+
+        XCTAssertFalse(store.add(assessment(1)))
+        XCTAssertEqual(store.assessments, [first])
+        XCTAssertFalse(store.delete(at: [0]))
+        XCTAssertEqual(store.assessments, [first])
+
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.moveItem(at: backup, to: url)
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [first])
+        XCTAssertTrue(store.delete(at: [0]))
+        let reopened = HistoryStore(directory: directory)
+        XCTAssertTrue(reopened.isLoaded)
+        XCTAssertTrue(reopened.assessments.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), Data("[]".utf8))
+    }
+    private func writeLegacyHistory(_ records: [EnvironmentAssessment], at url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(records).write(to: url, options: .atomic)
+    }
+
+    @MainActor
+    func testLegacyRecordsAreSortedWithoutRewritingTheOriginalJSON() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let records = [assessment(1), assessment(3), assessment(2)]
+        try writeLegacyHistory(records, at: url)
+        let bytes = try Data(contentsOf: url)
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.isLoaded)
+        XCTAssertEqual(store.assessments, [records[1], records[2], records[0]])
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        try checkProtection(at: url)
+    }
+
+    @MainActor
+    func testSuccessfulSavesKeepTheLatestHundredAndDeletionSurvivesRelaunch() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let records = (0...100).map(assessment)
+        try writeLegacyHistory(Array(records.prefix(100).reversed()), at: url)
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.add(records[100]))
+        XCTAssertEqual(store.assessments, Array(records.suffix(100).reversed()))
+        try checkProtection(at: url)
+        XCTAssertFalse(store.delete(at: [100]))
+        XCTAssertTrue(store.delete(at: [0, 99]))
+        let expected = Array(records[2...99].reversed())
+        XCTAssertEqual(store.assessments, expected)
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, expected)
+        try checkProtection(at: url)
+    }
+
+    private func checkProtection(at url: URL) throws {
+        // Simulators may lack a data protection class. Verify it on a device.
+        #if !targetEnvironment(simulator)
+        let values = try url.resourceValues(forKeys: [.fileProtectionKey])
+        XCTAssertEqual(values.fileProtection, .complete)
+        #endif
+    }
+
+    @MainActor
+    func testReleasedRecordWithLocalizedTextLoadsWithoutMigrationOfItsContents() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let fixture = Data("""
+        [{
+          "id":"4C146572-FFFC-4C07-B596-39E2576A268A",
+          "measuredAt":"2026-10-01T09:00:00Z",
+          "score":50,
+          "metrics":[{
+            "id":"641C40EA-928F-4AF0-B5D5-8489073E7DA3", "kind":"light", "value":400,
+            "unit":"lx", "score":50, "summary":"明るさ", "detail":"机の上",
+            "confidence":"estimated", "sourceIDs":["example"]
+          }],
+          "recommendations":[{
+            "id":"F68A79B8-4FC6-494A-A76C-C2355C2CAEC1", "title":"照明",
+            "action":"照明を調整", "priority":"medium", "metric":"light"
+          }],
+          "checks":[{"id":"posture","title":"姿勢","guidance":"座り方","isSatisfied":true}],
+          "algorithmVersion":"0.1.0"
+        }]
+        """.utf8)
+        try fixture.write(to: url)
+        let store = HistoryStore(directory: directory)
+        let record = try XCTUnwrap(store.assessments.first)
+        XCTAssertEqual(record.metrics.first?.summary, "明るさ")
+        XCTAssertEqual(record.recommendations.first?.action, "照明を調整")
+        XCTAssertEqual(record.checks.first?.isSatisfied, true)
+        XCTAssertEqual(try Data(contentsOf: url), fixture)
+        XCTAssertTrue(store.add(assessment(2)))
+        XCTAssertTrue(HistoryStore(directory: directory).assessments.contains(record))
+    }
+}
