@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 
 struct HomeView: View {
@@ -219,13 +218,8 @@ struct InsufficientCoverageOrb: View {
 }
 
 private struct FocusTimerCard: View {
-    @State private var endDate: Date?
-    @State private var now = Date()
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    private var remaining: TimeInterval {
-        max(0, endDate?.timeIntervalSince(now) ?? 50 * 60)
-    }
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var countdown = FocusCountdown()
 
     var body: some View {
         HStack(spacing: 16) {
@@ -233,7 +227,7 @@ private struct FocusTimerCard: View {
                 Circle()
                     .stroke(WorkspaceColor.sky.opacity(0.18), lineWidth: 7)
                 Circle()
-                    .trim(from: 0, to: CGFloat(remaining / (50 * 60)))
+                    .trim(from: 0, to: CGFloat(countdown.fraction))
                     .stroke(WorkspaceColor.sky, style: StrokeStyle(lineWidth: 7, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Image(systemName: "timer")
@@ -244,7 +238,7 @@ private struct FocusTimerCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text("50分フォーカス", "50-minute focus"))
                     .font(.headline)
-                Text(timeLabel)
+                Text(countdown.label)
                     .font(.title3.monospacedDigit().weight(.semibold))
                 Text(L10n.text("終了後は10分、作業から離れましょう", "Take a 10-minute work break afterward"))
                     .font(.caption)
@@ -254,29 +248,29 @@ private struct FocusTimerCard: View {
             Spacer()
 
             Button {
-                if endDate == nil {
-                    endDate = Date().addingTimeInterval(50 * 60)
-                } else {
-                    endDate = nil
-                }
+                countdown.toggle(at: .now)
             } label: {
-                Image(systemName: endDate == nil ? "play.fill" : "stop.fill")
+                Image(systemName: countdown.isRunning ? "stop.fill" : "play.fill")
                     .frame(width: 42, height: 42)
             }
             .buttonStyle(.bordered)
-            .accessibilityLabel(endDate == nil ? L10n.text("タイマー開始", "Start timer") : L10n.text("タイマー停止", "Stop timer"))
+            .accessibilityLabel(countdown.isRunning ? L10n.text("タイマー停止", "Stop timer") : L10n.text("タイマー開始", "Start timer"))
         }
         .workspaceCard()
-        .onReceive(ticker) { date in
-            now = date
-            if let endDate, date >= endDate {
-                self.endDate = nil
+        // SwiftUI cancels this task when the card disappears, the app becomes
+        // inactive or the deadline changes. An idle card needs no ticking timer.
+        .task(id: scenePhase == .active ? countdown.deadline : nil) {
+            guard scenePhase == .active, let deadline = countdown.deadline else { return }
+            while !Task.isCancelled, countdown.deadline == deadline {
+                let instant = Date()
+                countdown.refresh(at: instant)
+                guard countdown.isRunning else { return }
+                do {
+                    try await Task.sleep(for: .seconds(min(1, deadline.timeIntervalSince(instant))))
+                } catch {
+                    return
+                }
             }
         }
-    }
-
-    private var timeLabel: String {
-        let total = Int(remaining)
-        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 }
