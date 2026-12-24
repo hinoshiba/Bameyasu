@@ -15,9 +15,8 @@ final class SoundMeter: ObservableObject {
     @Published private(set) var isRunning = false
 
     private let engine = AVAudioEngine()
-    private var recentLevels: [Double] = []
-    private var calibrationTrim = 0.0
-    private var filter = AWeightingFilter()
+    private var levels = SoundLevelWindow()
+    private var generation: UInt64 = 0
 
     func start(calibrationTrim: Double) async throws {
         let granted = await withCheckedContinuation { continuation in
@@ -27,10 +26,11 @@ final class SoundMeter: ObservableObject {
         }
         guard granted else { throw SensorStartError.permissionDenied }
 
-        self.calibrationTrim = calibrationTrim
+        try Task.checkCancellation()
+        generation &+= 1
+        let currentGeneration = generation
         reading = .empty
-        recentLevels.removeAll(keepingCapacity: true)
-        filter.reset()
+        levels = SoundLevelWindow()
 
         let session = AVAudioSession.sharedInstance()
         do {
@@ -47,40 +47,27 @@ final class SoundMeter: ObservableObject {
                 throw SensorStartError.hardwareUnavailable
             }
 
+            // Only the tap uses this filter. Consume the borrowed channel while
+            // the audio buffer is valid and pass only the scalar to the UI.
+            let analyzer = SoundAnalyzer(sampleRate: format.sampleRate)
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 2_048, format: format) { [weak self] buffer, _ in
-                guard let channel = buffer.floatChannelData?.pointee else { return }
-                let count = Int(buffer.frameLength)
-                guard count > 0 else { return }
-
+                guard let channel = buffer.floatChannelData?.pointee,
+                      let dbfs = analyzer.level(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+                else { return }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    var energy = 0.0
-                    let applyAWeighting = abs(format.sampleRate - 48_000) < 100
-                    for index in 0..<count {
-                        let input = Double(channel[index])
-                        let weighted = applyAWeighting ? self.filter.process(input) : input
-                        energy += weighted * weighted
-                    }
-                    let rms = sqrt(energy / Double(count))
-                    let dbfs = 20 * log10(max(rms, 0.000_000_1))
-
-                    // 100 dB is a device-dependent initial reference offset, not calibration.
-                    // It becomes useful only after comparison with a known sound-level meter.
-                    let estimate = min(120, max(20, dbfs + 100 + self.calibrationTrim))
-                    self.recentLevels.append(estimate)
-                    if self.recentLevels.count > 40 { self.recentLevels.removeFirst() }
-                    let meanEnergy = self.recentLevels
-                        .map { pow(10, $0 / 10) }
-                        .reduce(0, +) / Double(self.recentLevels.count)
-                    let equivalentLevel = 10 * log10(max(meanEnergy, 0.000_000_1))
-                    let variation = self.recentLevels.map { abs($0 - equivalentLevel) }.reduce(0, +) / Double(self.recentLevels.count)
-                    self.reading = SoundReading(estimatedDBA: equivalentLevel, rawDBFS: dbfs, variation: variation)
+                    guard let self, self.isRunning, self.generation == currentGeneration else { return }
+                    self.reading = self.levels.append(dbfs: dbfs, trim: calibrationTrim)
                 }
             }
 
             engine.prepare()
-            try engine.start()
+            do {
+                try engine.start()
+            } catch {
+                input.removeTap(onBus: 0)
+                throw error
+            }
             isRunning = true
         } catch {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
@@ -98,7 +85,41 @@ final class SoundMeter: ObservableObject {
     }
 }
 
-private final class AWeightingFilter {
+struct SoundLevelWindow {
+    private var samples: [(level: Double, energy: Double)] = []
+
+    mutating func append(dbfs: Double, trim: Double) -> SoundReading {
+        // The 100 dB device-dependent reference is not a calibration.
+        let estimate = min(120, max(20, dbfs + 100 + trim))
+        if samples.count == 40 { samples.removeFirst() }
+        samples.append((estimate, pow(10, estimate / 10)))
+        // Preserve chronological summation across large dynamic ranges.
+        let meanEnergy = samples.reduce(0) { $0 + $1.energy } / Double(samples.count)
+        let equivalent = 10 * log10(max(meanEnergy, 0.000_000_1))
+        let variation = samples.reduce(0) { $0 + abs($1.level - equivalent) } / Double(samples.count)
+        return SoundReading(estimatedDBA: equivalent, rawDBFS: dbfs, variation: variation)
+    }
+}
+
+final class SoundAnalyzer {
+    private let applyAWeighting: Bool
+
+    init(sampleRate: Double) {
+        applyAWeighting = abs(sampleRate - 48_000) < 100
+    }
+
+    func level(_ samples: UnsafeBufferPointer<Float>) -> Double? {
+        guard !samples.isEmpty else { return nil }
+        var energy = 0.0
+        for sample in samples {
+            let input = Double(sample)
+            let weighted = applyAWeighting ? process(input) : input
+            energy += weighted * weighted
+        }
+        return 20 * log10(max(sqrt(energy / Double(samples.count)), 0.000_000_1))
+    }
+
+
     // Bilinear-transform coefficients for an IEC A-weighting curve at 48 kHz.
     // The filter shapes frequency response only; it does not calibrate SPL.
     private let numerator = [
@@ -112,12 +133,7 @@ private final class AWeightingFilter {
     private var inputHistory = Array(repeating: 0.0, count: 7)
     private var outputHistory = Array(repeating: 0.0, count: 7)
 
-    func reset() {
-        inputHistory = Array(repeating: 0.0, count: 7)
-        outputHistory = Array(repeating: 0.0, count: 7)
-    }
-
-    func process(_ sample: Double) -> Double {
+    private func process(_ sample: Double) -> Double {
         for index in stride(from: inputHistory.count - 1, through: 1, by: -1) {
             inputHistory[index] = inputHistory[index - 1]
             outputHistory[index] = outputHistory[index - 1]
