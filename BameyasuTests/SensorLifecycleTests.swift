@@ -3,6 +3,37 @@ import XCTest
 @testable import Bameyasu
 
 final class SensorLifecycleTests: XCTestCase {
+    func testMeasurementTicksStayAnchoredDespiteLateWakeups() {
+        let start = ContinuousClock.now
+        for seconds in [10, 15, 8] {
+            var countdown = MeasurementCountdown(seconds: seconds, start: start)
+            for tick in 1...seconds {
+                let target = start.advanced(by: .seconds(tick))
+                XCTAssertEqual(countdown.nextTick, target)
+                countdown.refresh(at: target.advanced(by: .nanoseconds(-1)))
+                XCTAssertEqual(countdown.secondsRemaining, seconds - tick + 1)
+                countdown.refresh(at: target.advanced(by: .milliseconds(125)))
+                XCTAssertEqual(countdown.secondsRemaining, seconds - tick)
+            }
+        }
+    }
+
+    func testDelayedMeasurementSkipsMissedTicksAndStopsAtTheDeadline() {
+        let start = ContinuousClock.now
+        var countdown = MeasurementCountdown(seconds: 10, start: start)
+        countdown.refresh(at: start.advanced(by: .milliseconds(3_400)))
+        XCTAssertEqual(countdown.secondsRemaining, 7)
+        XCTAssertEqual(countdown.nextTick, start.advanced(by: .seconds(4)))
+        countdown.refresh(at: start.advanced(by: .seconds(10)))
+        XCTAssertEqual(countdown.secondsRemaining, 0)
+        countdown.refresh(at: start.advanced(by: .seconds(12)))
+        XCTAssertEqual(countdown.secondsRemaining, 0)
+
+        var suspended = MeasurementCountdown(seconds: 8, start: start)
+        suspended.refresh(at: start.advanced(by: .seconds(60)))
+        XCTAssertEqual(suspended.secondsRemaining, 0)
+    }
+
     func testMotionWindowMatchesReferenceBeforeAndAfterEviction() {
         var window = MotionWindow()
         var history: [Double] = []

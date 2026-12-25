@@ -122,7 +122,7 @@ final class ScanCoordinator: ObservableObject {
             if measurementID == id {
                 measurementTask = nil
                 isMeasuring = false
-                secondsRemaining = 0
+                if secondsRemaining != 0 { secondsRemaining = 0 }
             }
         }
 
@@ -206,10 +206,17 @@ final class ScanCoordinator: ObservableObject {
 
     private func countDown() async throws {
         try Task.checkCancellation()
-        while secondsRemaining > 0 {
-            try await Task.sleep(for: .seconds(1))
+        // Start only after the sensor is ready. Main-actor work between
+        // updates must not extend the next sampling interval.
+        let clock = ContinuousClock()
+        var countdown = MeasurementCountdown(seconds: secondsRemaining, start: clock.now)
+        while countdown.secondsRemaining > 0 {
+            try await clock.sleep(until: countdown.nextTick)
             try Task.checkCancellation()
-            secondsRemaining -= 1
+            countdown.refresh(at: clock.now)
+            if secondsRemaining != countdown.secondsRemaining {
+                secondsRemaining = countdown.secondsRemaining
+            }
         }
     }
 
@@ -238,6 +245,29 @@ final class ScanCoordinator: ObservableObject {
         case .noise: soundMeter.stop()
         case .stability: motionMeter.stop()
         default: break
+        }
+    }
+}
+
+struct MeasurementCountdown {
+    private let deadline: ContinuousClock.Instant
+    private(set) var secondsRemaining: Int
+
+    init(seconds: Int, start: ContinuousClock.Instant) {
+        secondsRemaining = max(0, seconds)
+        deadline = start.advanced(by: .seconds(secondsRemaining))
+    }
+
+    var nextTick: ContinuousClock.Instant {
+        guard secondsRemaining > 0 else { return deadline }
+        return deadline.advanced(by: .seconds(1 - secondsRemaining))
+    }
+
+    mutating func refresh(at now: ContinuousClock.Instant) {
+        // Coalesce missed ticks into one UI update. Each scan has at most
+        // 15 ticks, all anchored to the original deadline.
+        while secondsRemaining > 0 && now >= nextTick {
+            secondsRemaining -= 1
         }
     }
 }
