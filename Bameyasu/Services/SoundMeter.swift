@@ -174,7 +174,7 @@ struct SoundTap: Sendable {
         // Do not wait on another callback or the UI. If a snapshot is
         // being read, the next summary still includes this sample.
         _ = input.withLockIfAvailableUnchecked { input in
-            guard let dbfs = input.analyzer.level(in: buffer) else { return }
+            guard run.acceptsAudio, let dbfs = input.analyzer.level(in: buffer) else { return }
             run.publishIfAvailable(input.levels.append(dbfs: dbfs, trim: trim))
         }
     }
