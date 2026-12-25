@@ -2,6 +2,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 
 struct LightReading: Equatable, Sendable {
     var estimatedLux: Double?
@@ -120,6 +121,33 @@ struct LightWindow: Sendable {
     }
 }
 
+/// Stops are queued behind potentially slow device work. Revoke the request
+/// immediately so a queued start or a late sample can see the cancellation.
+struct CameraStartRequest: Sendable {
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    var isCancelled: Bool { cancelled.withLock { $0 } }
+
+    func cancel() {
+        cancelled.withLock { $0 = true }
+    }
+
+    func perform<Output>(
+        prepare: () -> Output?,
+        start: (Output) -> Bool,
+        stop: () -> Void
+    ) -> Bool {
+        guard !isCancelled, let output = prepare(), !isCancelled else { return false }
+        guard start(output), !isCancelled else {
+            // A synchronous start may have completed after cancellation.
+            // Even a failed start can leave delegate work on the sample queue.
+            cancel()
+            stop()
+            return false
+        }
+        return true
+    }
+}
+
 /// Session configuration, start, stop and receiver lifetime are serialized on
 /// sessionQueue. Sample buffers only enter the separate sample delegate queue.
 private final class CameraSession: @unchecked Sendable {
@@ -128,6 +156,7 @@ private final class CameraSession: @unchecked Sendable {
     private let sampleQueue = DispatchQueue(label: "com.hinoshiba.bameyasu.camera.samples", qos: .userInitiated)
     private var output: AVCaptureVideoDataOutput?
     private var receiver: LightSampleReceiver?
+    @MainActor private var activeRequest: CameraStartRequest?
 
     // Enqueue the start on the same actor that requests a stop. An executor
     // hop before enqueueing could otherwise let stop overtake a pending start.
@@ -136,35 +165,43 @@ private final class CameraSession: @unchecked Sendable {
         device: AVCaptureDevice,
         receive: @escaping @Sendable (Double) -> Void
     ) async -> Bool {
-        await withCheckedContinuation { continuation in
-            sessionQueue.async { [self] in
-                if output == nil { configureSession(device: device) }
-                guard let output else {
-                    continuation.resume(returning: false)
-                    return
+        let request = CameraStartRequest()
+        activeRequest = request
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                sessionQueue.async { [self] in
+                    let started = request.perform {
+                        if output == nil { configureSession(device: device) }
+                        return output
+                    } start: { output in
+                        let next = LightSampleReceiver(request: request, receive: receive)
+                        output.setSampleBufferDelegate(next, queue: sampleQueue)
+                        receiver = next
+                        guard !request.isCancelled else { return false }
+                        if !captureSession.isRunning { captureSession.startRunning() }
+                        return captureSession.isRunning
+                    } stop: {
+                        stopOnQueue()
+                    }
+                    continuation.resume(returning: started)
                 }
-                let next = LightSampleReceiver(receive: receive)
-                output.setSampleBufferDelegate(next, queue: sampleQueue)
-                receiver = next
-                if !captureSession.isRunning { captureSession.startRunning() }
-                let running = captureSession.isRunning
-                if !running { detachReceiver() }
-                continuation.resume(returning: running)
             }
+        } onCancel: {
+            request.cancel()
         }
     }
 
     @MainActor
     func stop() {
-        sessionQueue.async { [self] in
-            detachReceiver()
-            if captureSession.isRunning { captureSession.stopRunning() }
-        }
+        activeRequest?.cancel()
+        activeRequest = nil
+        sessionQueue.async { [self] in stopOnQueue() }
     }
 
-    private func detachReceiver() {
+    private func stopOnQueue() {
         output?.setSampleBufferDelegate(nil, queue: nil)
         receiver = nil
+        if captureSession.isRunning { captureSession.stopRunning() }
     }
 
     private func configureSession(device: AVCaptureDevice) {
@@ -203,9 +240,11 @@ private final class CameraSession: @unchecked Sendable {
 }
 
 private final class LightSampleReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let request: CameraStartRequest
     private let receive: @Sendable (Double) -> Void
 
-    init(receive: @escaping @Sendable (Double) -> Void) {
+    init(request: CameraStartRequest, receive: @escaping @Sendable (Double) -> Void) {
+        self.request = request
         self.receive = receive
     }
 
@@ -214,8 +253,10 @@ private final class LightSampleReceiver: NSObject, AVCaptureVideoDataOutputSampl
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let contrast = LightContrast.ratio(pixelBuffer: pixelBuffer) else { return }
+        guard !request.isCancelled,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let contrast = LightContrast.ratio(pixelBuffer: pixelBuffer),
+              !request.isCancelled else { return }
         receive(contrast)
     }
 }
