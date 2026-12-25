@@ -5,7 +5,9 @@ import UIKit
 struct BameyasuApp: App {
     @UIApplicationDelegateAdaptor(CheckPreviewPrivacy.self) private var privacy
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var historyStore = HistoryStore()
+    @StateObject private var historyStore = HistoryStore(
+        protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+    )
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
 
     var body: some Scene {
@@ -21,10 +23,15 @@ struct BameyasuApp: App {
             }
             .environmentObject(historyStore)
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { historyStore.loadIfNeeded() }
+                if phase == .active {
+                    historyStore.updateProtectedDataAvailability(UIApplication.shared.isProtectedDataAvailable)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                historyStore.updateProtectedDataAvailability(false)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                historyStore.loadIfNeeded()
+                historyStore.updateProtectedDataAvailability(UIApplication.shared.isProtectedDataAvailable)
             }
             .tint(WorkspaceColor.ember)
         }

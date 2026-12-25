@@ -10,11 +10,12 @@ final class HistoryStore: ObservableObject {
     /// Earlier versions could save a result twice. Keep every record intact
     /// and give each visible occurrence its own identity for this session.
     struct Row: Identifiable {
-        let id = UUID()
+        let id: UUID
         let assessment: EnvironmentAssessment
         let hasSufficientCoverage: Bool
 
-        init(_ assessment: EnvironmentAssessment) {
+        init(_ assessment: EnvironmentAssessment, id: UUID = UUID()) {
+            self.id = id
             self.assessment = assessment
             hasSufficientCoverage = assessment.hasSufficientCoverage
         }
@@ -29,7 +30,7 @@ final class HistoryStore: ObservableObject {
 
     @Published private(set) var loadState = LoadState.unavailable
 
-    var isLoaded: Bool { loadState == .ready }
+    var isLoaded: Bool { protectedDataAvailable && loadState == .ready }
 
     private let fileManager: FileManager
     private let directory: URL?
@@ -46,8 +47,10 @@ final class HistoryStore: ObservableObject {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var needsProtectionUpgrade = false
+    private var protectedDataAvailable: Bool
 
-    init(fileManager: FileManager = .default, directory: URL? = nil) {
+    init(fileManager: FileManager = .default, directory: URL? = nil, protectedDataAvailable: Bool = true) {
+        self.protectedDataAvailable = protectedDataAvailable
         self.fileManager = fileManager
         self.directory = directory
 
@@ -85,14 +88,41 @@ final class HistoryStore: ObservableObject {
         return try Data(contentsOf: url)
     }
 
-    func loadIfNeeded() {
-        guard !isLoaded else {
+    func assessment(for id: Row.ID) -> EnvironmentAssessment? {
+        guard isLoaded else { return nil }
+        return rows.first { $0.id == id }?.assessment
+    }
+
+    /// UIKit can notify us before the file actually becomes inaccessible.
+    /// Block reloads and saves immediately, including any pending UI action.
+    func updateProtectedDataAvailability(_ available: Bool) {
+        protectedDataAvailable = available
+        if available {
+            // The app may have been suspended during a deletion or restore.
+            loadIfNeeded(revalidate: true)
+        } else {
+            hideHistory(.unavailable)
+        }
+    }
+
+    private func hideHistory(_ state: LoadState) {
+        if loadState != state { loadState = state }
+        if !rows.isEmpty { rows = [] }
+    }
+
+    func loadIfNeeded(revalidate: Bool = false) {
+        guard protectedDataAvailable else { return }
+        guard revalidate || !isLoaded else {
             upgradeProtectionIfNeeded()
             return
         }
-        guard let fileURL else { return }
+        guard let fileURL else {
+            hideHistory(.unavailable)
+            return
+        }
         do {
             guard let data = try historyData(at: fileURL) else {
+                if isLoaded && loadedRevision == nil { return }
                 diskOrder = []
                 rows = []
                 loadedRevision = nil
@@ -102,18 +132,25 @@ final class HistoryStore: ObservableObject {
             }
             needsProtectionUpgrade = true
             upgradeProtectionIfNeeded()
+            let revision = SHA256.hash(data: data)
+            if isLoaded && revision == loadedRevision { return }
             let saved = try decoder.decode([EnvironmentAssessment].self, from: Self.utf8History(data))
-            loadedRevision = SHA256.hash(data: data)
-            let stored = saved.map(Row.init)
+            // Reuse session-only selection IDs after unlock only when all
+            // stored bytes match. A restored file can reuse assessment IDs.
+            let reuse = revision == loadedRevision && saved.count == diskOrder.count
+            let stored = saved.enumerated().map { index, assessment in
+                Row(assessment, id: reuse ? diskOrder[index] : UUID())
+            }
+            loadedRevision = revision
             diskOrder = stored.map(\.id)
             rows = stored.sorted { $0.assessment.measuredAt > $1.assessment.measuredAt }
             loadState = .ready
         } catch is DecodingError {
-            loadState = .unrecognizedFormat
+            hideHistory(.unrecognizedFormat)
         } catch {
             // A locked device or unreadable existing file is not an empty history.
             // Never replace it with the next check. Retry after unlock or on demand.
-            loadState = .unavailable
+            hideHistory(.unavailable)
         }
     }
 

@@ -19,6 +19,82 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testProtectedHistoryReleasesRowsAndWaitsForUnlockEvenWhileFileIsReadable() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let saved = assessment(1)
+        try writeLegacyHistory([saved, saved, assessment(2)], at: url)
+        let original = try Data(contentsOf: url)
+        let store = HistoryStore(directory: directory, protectedDataAvailable: false)
+        XCTAssertFalse(store.isLoaded)
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertFalse(store.add(assessment(3)))
+        store.updateProtectedDataAvailability(true)
+        let displayed = store.rows
+        XCTAssertEqual(Set(displayed.map(\.id)).count, 3)
+        let selected = try XCTUnwrap(displayed.last?.id)
+        XCTAssertEqual(store.assessment(for: selected), saved)
+        for _ in 0..<2 {
+            store.updateProtectedDataAvailability(false)
+            store.loadIfNeeded()
+            XCTAssertFalse(store.isLoaded)
+            XCTAssertTrue(store.rows.isEmpty)
+            XCTAssertTrue(store.trend.isEmpty)
+            XCTAssertNil(store.assessment(for: selected))
+            XCTAssertFalse(store.delete(at: [0], from: displayed))
+            XCTAssertFalse(store.add(assessment(3)))
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            store.updateProtectedDataAvailability(true)
+            XCTAssertEqual(store.rows.map(\.id), displayed.map(\.id))
+            XCTAssertEqual(store.assessment(for: selected), saved)
+        }
+        XCTAssertTrue(store.delete(at: [2]))
+        XCTAssertNil(store.assessment(for: selected))
+        XCTAssertEqual(store.assessments, [displayed[0].assessment, saved])
+    }
+
+    @MainActor
+    func testReturningToChangedHistoryRetiresOldDetailAndStaleListActions() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let first = assessment(4)
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.add(first))
+        let displayed = store.rows
+        let selection = try XCTUnwrap(displayed.first?.id)
+        store.updateProtectedDataAvailability(true)
+        XCTAssertEqual(store.assessment(for: selection), first)
+
+        let replacement = EnvironmentAssessment(
+            id: first.id, measuredAt: first.measuredAt, score: 25, metrics: [], recommendations: [], checks: []
+        )
+        try writeLegacyHistory([replacement], at: url)
+        store.updateProtectedDataAvailability(true)
+        XCTAssertEqual(store.assessments, [replacement])
+        XCTAssertNil(store.assessment(for: selection))
+        XCTAssertFalse(store.delete(at: [0], from: displayed))
+        let restored = try XCTUnwrap(store.rows.first?.id)
+        store.updateProtectedDataAvailability(false)
+        let unreadable = Data("preserved".utf8)
+        try unreadable.write(to: url)
+        store.updateProtectedDataAvailability(true)
+        XCTAssertEqual(store.loadState, .unrecognizedFormat)
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertNil(store.assessment(for: restored))
+        XCTAssertFalse(store.add(first))
+        XCTAssertEqual(try Data(contentsOf: url), unreadable)
+        try writeLegacyHistory([replacement], at: url)
+        store.updateProtectedDataAvailability(true)
+        XCTAssertTrue(store.isLoaded)
+        try FileManager.default.removeItem(at: url)
+        store.updateProtectedDataAvailability(true)
+        XCTAssertTrue(store.isLoaded)
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertNil(store.assessment(for: restored))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @MainActor
     func testSwitcherHidesPresentedResultsWithoutReplacingHistoryOrOtherWindows() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
