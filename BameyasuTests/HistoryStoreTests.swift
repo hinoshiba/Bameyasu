@@ -347,6 +347,65 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testEditingSortedLegacyRowsPreservesUnknownFieldsOnTheRightOccurrence() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let duplicate = assessment(1)
+        let entries = try [duplicate, assessment(3), duplicate, assessment(2)].enumerated().map { index, check in
+            let encoded = try encoder.encode(check)
+            let original = String(decoding: encoded.dropLast(), as: UTF8.self)
+            // Braces and escaped quotes in strings must not change the record boundaries.
+            return original + #", "future": {"index": \#(index), "v": 1.234567890123456789, "a": [{"s":"日\"}, {\\🌱"}]}}"#
+        }
+        let file = "[\n" + entries.joined(separator: ",\n") + "\n]"
+        let encodings: [String.Encoding] = [.utf8, .utf16, .utf32, .utf16LittleEndian, .utf16BigEndian,
+                                            .utf32LittleEndian, .utf32BigEndian]
+        for encoding in encodings {
+            try XCTUnwrap(file.data(using: encoding)).write(to: url)
+            let store = HistoryStore(directory: directory)
+            let displayed = store.rows
+            XCTAssertEqual(displayed.count, 4, encoding.description)
+            XCTAssertTrue(store.add(assessment(4)))
+            XCTAssertTrue(store.delete(at: [2], from: displayed))
+            let bytes = try Data(contentsOf: url)
+            let expectedTail = "," + [entries[1], entries[3], entries[2]].joined(separator: ",") + "]"
+            XCTAssertTrue(String(decoding: bytes, as: UTF8.self).hasSuffix(expectedTail))
+            XCTAssertEqual(HistoryStore(directory: directory).assessments, store.assessments)
+        }
+    }
+
+    @MainActor
+    func testTruncatedWideCharacterHistoryIsNeverRepairedBySavingOverIt() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        for encoding: String.Encoding in [.utf16, .utf32, .utf16BigEndian, .utf32BigEndian] {
+            var bytes = try XCTUnwrap("[]".data(using: encoding))
+            bytes.append(0)
+            try bytes.write(to: url)
+            let store = HistoryStore(directory: directory)
+            XCTAssertFalse(store.isLoaded)
+            XCTAssertFalse(store.add(assessment(5)))
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+        }
+    }
+
+    @MainActor
+    func testDeletingEveryRowAndStartingAgainRetainsNoOldPayload() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.add(assessment(1)))
+        XCTAssertTrue(store.add(assessment(2)))
+        XCTAssertTrue(store.delete(at: [0, 1]))
+        XCTAssertEqual(try Data(contentsOf: url), Data("[]".utf8))
+        let fresh = assessment(3)
+        XCTAssertTrue(store.add(fresh))
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [fresh])
+    }
+
+    @MainActor
     func testReleasedRecordWithLocalizedTextLoadsWithoutMigrationOfItsContents() throws {
         let directory = try temporaryDirectory()
         let url = directory.appendingPathComponent("assessments.json")
