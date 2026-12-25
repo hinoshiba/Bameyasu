@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import Bameyasu
 
@@ -15,6 +16,59 @@ final class HistoryStoreTests: XCTestCase {
             measuredAt: Date(timeIntervalSince1970: TimeInterval(1_700_000_000 + index)),
             score: 50, metrics: [], recommendations: [], checks: []
         )
+    }
+
+    @MainActor
+    func testSwitcherHidesPresentedResultsWithoutReplacingHistoryOrOtherWindows() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let other = UIWindow(windowScene: scene)
+        let prompt = UIWindow(windowScene: scene)
+        defer {
+            for item in [window, other, prompt] {
+                item.isHidden = true
+                item.windowScene = nil
+            }
+        }
+        let initialCount = window.subviews.count
+        CheckPreviewPrivacy.cover([window])
+        XCTAssertEqual(window.subviews.count, initialCount)
+        prompt.windowLevel = .alert
+        prompt.isHidden = false
+        other.isHidden = false
+        window.isHidden = false
+        let otherCount = other.subviews.count
+        let promptCount = prompt.subviews.count
+        let history = UIView(frame: window.bounds)
+        window.addSubview(history)
+        let count = window.subviews.count
+        CheckPreviewPrivacy.cover([window, prompt])
+        let label = try XCTUnwrap(window.subviews.last as? UILabel)
+        XCTAssertEqual(label.text, "Bameyasu")
+        XCTAssertFalse(label.isUserInteractionEnabled)
+        XCTAssertTrue(label.accessibilityElementsHidden)
+        XCTAssertEqual(label.frame, window.bounds)
+        XCTAssertTrue(label.autoresizingMask.contains([.flexibleWidth, .flexibleHeight]))
+        let background = try XCTUnwrap(label.backgroundColor)
+        for mode in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection { $0.userInterfaceStyle = mode }
+            XCTAssertEqual(background.resolvedColor(with: traits).cgColor.alpha, 1)
+        }
+
+        let report = UIView(frame: window.bounds)
+        window.addSubview(report)
+        CheckPreviewPrivacy.cover([window])
+        XCTAssertTrue(window.subviews.last === label)
+        XCTAssertEqual(window.subviews.count, count + 2)
+        XCTAssertEqual(other.subviews.count, otherCount)
+        XCTAssertEqual(prompt.subviews.count, promptCount)
+        CheckPreviewPrivacy.restore([other])
+        XCTAssertTrue(label.superview === window)
+        CheckPreviewPrivacy.restore([window])
+        CheckPreviewPrivacy.restore([window])
+        XCTAssertNil(label.superview)
+        XCTAssertTrue(history.superview === window)
+        XCTAssertTrue(window.subviews.last === report)
     }
 
     @MainActor
