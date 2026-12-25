@@ -4,27 +4,25 @@ import UIKit
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @AppStorage("soundCalibrationTrim") private var calibrationTrim = 0.0
-    @AppStorage("soundCalibrationConfirmed") private var calibrationConfirmed = false
+    @State private var calibration = SoundCalibration(defaults: .standard)
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = true
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle(L10n.text("基準器と比較済み", "Compared with a reference meter"), isOn: $calibrationConfirmed)
+                    Toggle(L10n.text("基準器と比較済み", "Compared with a reference meter"), isOn: $calibration.isConfirmed)
                     VStack(alignment: .leading, spacing: 9) {
                         HStack {
                             Text(L10n.text("補正値", "Calibration trim"))
                             Spacer()
-                            Text(String(format: "%+.1f dB", calibrationTrim))
+                            Text(String(format: "%+.1f dB", calibration.trim))
                                 .monospacedDigit()
                         }
-                        Slider(value: $calibrationTrim, in: -20...20, step: 0.5)
+                        Slider(value: $calibration.trim, in: SoundCalibration.trimRange, step: 0.5)
                     }
                     Button(L10n.text("補正をリセット", "Reset calibration"), role: .destructive) {
-                        calibrationTrim = 0
-                        calibrationConfirmed = false
+                        calibration.reset(in: .standard)
                     }
                 } header: {
                     Text(L10n.text("音量の比較校正", "Sound comparison calibration"))
@@ -76,6 +74,7 @@ struct SettingsView: View {
                     Text("Copyright © 2026 hinoshiba")
                 }
             }
+            .onChange(of: calibration) { _, updated in updated.save(to: .standard) }
             .navigationTitle(L10n.text("設定", "Settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

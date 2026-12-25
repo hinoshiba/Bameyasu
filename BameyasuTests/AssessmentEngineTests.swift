@@ -269,6 +269,91 @@ final class AssessmentEngineTests: XCTestCase {
         XCTAssertEqual(result.score, 80)
     }
 
+    func testCalibrationPreservesValidSettingsAndRequiresTheSameConfirmedTrim() throws {
+        let suite = "CalibrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = SoundCalibration(defaults: defaults)
+        XCTAssertEqual(initial.trim, 0)
+        XCTAssertFalse(initial.isConfirmed)
+        defaults.set(true, forKey: "soundCalibrationConfirmed")
+        XCTAssertFalse(initial.isStillConfirmed(in: defaults))
+        XCTAssertTrue(SoundCalibration(defaults: defaults).isStillConfirmed(in: defaults))
+
+        for value in [-20.0, -7.5, 0, 0.25, 20] {
+            defaults.set(value, forKey: "soundCalibrationTrim")
+            let start = SoundCalibration(defaults: defaults)
+            XCTAssertEqual(start.trim, value)
+            XCTAssertTrue(start.isStillConfirmed(in: defaults))
+            defaults.set(3, forKey: "soundCalibrationTrim")
+            XCTAssertFalse(start.isStillConfirmed(in: defaults))
+        }
+        let start = SoundCalibration(defaults: defaults)
+        defaults.set(false, forKey: "soundCalibrationConfirmed")
+        XCTAssertFalse(start.isStillConfirmed(in: defaults))
+    }
+
+    func testInvalidCalibrationCannotInfluenceTheOverallScore() throws {
+        let suite = "CalibrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SoundCalibration.confirmationKey)
+        let light = metric(kind: .light, score: 80, confidence: .estimated)
+        let invalid: [Any] = [-20.01, 20.01, Double.nan, Double.infinity, -Double.infinity,
+                              true, false, "10.5", ["bad"], ["a": 1]]
+        for value in invalid {
+            defaults.set(value, forKey: SoundCalibration.trimKey)
+            let calibration = SoundCalibration(defaults: defaults)
+            XCTAssertEqual(calibration.trim, 0)
+            XCTAssertFalse(calibration.isConfirmed)
+            let noise = AssessmentEngine.noiseResult(
+                decibels: 95, isCalibrated: calibration.isStillConfirmed(in: defaults)
+            )
+            XCTAssertEqual(noise.confidence, .estimated)
+            XCTAssertEqual(AssessmentEngine.assessment(metrics: [light, noise], checks: []).score, 80)
+        }
+
+        defaults.set(5, forKey: SoundCalibration.trimKey)
+        let invalidFlags: [Any] = [1, 1.0, 2, "true", "YES", [true]]
+        for value in invalidFlags {
+            defaults.removeObject(forKey: SoundCalibration.confirmationKey)
+            defaults.set(value, forKey: SoundCalibration.confirmationKey)
+            let calibration = SoundCalibration(defaults: defaults)
+            XCTAssertEqual(calibration.trim, 5)
+            XCTAssertFalse(calibration.isConfirmed)
+        }
+    }
+
+    func testExplicitEditsCanReplaceMistypedNumbersAndBooleans() throws {
+        let suite = "CalibrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SoundCalibration.trimKey)
+        defaults.set(1, forKey: SoundCalibration.confirmationKey)
+        var calibration = SoundCalibration(defaults: defaults)
+        XCTAssertEqual(calibration.trim, 0)
+        XCTAssertFalse(calibration.isConfirmed)
+        calibration.reset(in: defaults)
+        XCTAssertNil(defaults.object(forKey: SoundCalibration.trimKey))
+        XCTAssertNil(defaults.object(forKey: SoundCalibration.confirmationKey))
+        defaults.set(true, forKey: SoundCalibration.trimKey)
+        defaults.set(1, forKey: SoundCalibration.confirmationKey)
+        calibration.trim = 1
+        calibration.isConfirmed = true
+        calibration.save(to: defaults)
+        XCTAssertEqual(SoundCalibration(defaults: defaults), calibration)
+
+        defaults.set(123.5, forKey: SoundCalibration.trimKey)
+        calibration = SoundCalibration(defaults: defaults)
+        calibration.trim = -5
+        calibration.save(to: defaults)
+        XCTAssertEqual(SoundCalibration(defaults: defaults).trim, -5)
+        XCTAssertFalse(SoundCalibration(defaults: defaults).isConfirmed)
+        calibration.trim = .nan
+        calibration.save(to: defaults)
+        XCTAssertEqual(SoundCalibration(defaults: defaults).trim, -5)
+    }
+
     func testUncalibratedSoundIsAlwaysMarkedEstimated() {
         let result = AssessmentEngine.noiseResult(decibels: 88, isCalibrated: false)
         XCTAssertEqual(result.confidence, .estimated)
