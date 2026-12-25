@@ -67,12 +67,25 @@ final class ScanCoordinator: ObservableObject {
         return (Double(index) + stageFraction) / Double(measuredStages.count)
     }
 
+    /// Buttons belong to the measurement the user saw. A delayed tap must
+    /// not request another sensor or restart a cancelled measurement.
+    struct SensorStep: Equatable {
+        fileprivate let stage: Stage
+        fileprivate let generation: UInt64
+    }
+
+    var availableStep: SensorStep? {
+        guard !isMeasuring, stage == .light || stage == .noise || stage == .stability else { return nil }
+        return SensorStep(stage: stage, generation: measurementID)
+    }
+
     func begin() {
+        guard stage == .intro else { return }
         stage = .light
     }
 
-    func measureCurrent() {
-        guard !isMeasuring, stage == .light || stage == .noise || stage == .stability else { return }
+    func measure(_ step: SensorStep) {
+        guard availableStep == step else { return }
         // Claim the stage before scheduling work. A second tap or a skip in
         // the same turn must not start a different sensor.
         isMeasuring = true
@@ -84,8 +97,8 @@ final class ScanCoordinator: ObservableObject {
         }
     }
 
-    func skipCurrent() {
-        guard !isMeasuring else { return }
+    func skip(_ step: SensorStep) {
+        guard availableStep == step else { return }
         let reason = L10n.text("利用者がこの測定をスキップしました。", "This measurement was skipped.")
         switch stage {
         case .light: results.append(AssessmentEngine.unavailable(kind: .light, reason: reason))
