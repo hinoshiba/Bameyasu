@@ -87,6 +87,30 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedSavePreservesTheOldestCheckAndRejectsConflictingIDs() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let records = (0..<100).map(assessment).reversed()
+        try writeLegacyHistory(Array(records), at: url)
+        let store = HistoryStore(directory: directory)
+        let previous = try Data(contentsOf: url)
+        let first = try XCTUnwrap(store.assessments.first)
+        XCTAssertTrue(store.add(first))
+        XCTAssertTrue(store.delete(at: []))
+        XCTAssertEqual(store.assessments.map(\.id), records.map(\.id))
+        XCTAssertEqual(try Data(contentsOf: url), previous)
+
+        let conflict = EnvironmentAssessment(
+            id: first.id, measuredAt: first.measuredAt, score: 25,
+            metrics: [], recommendations: [], checks: []
+        )
+        XCTAssertFalse(store.add(conflict))
+        XCTAssertEqual(store.assessments.first?.score, 50)
+        XCTAssertEqual(try Data(contentsOf: url), previous)
+        XCTAssertEqual(HistoryStore(directory: directory).assessments.map(\.id), records.map(\.id))
+    }
+
+    @MainActor
     func testSuccessfulSavesKeepTheLatestHundredAndDeletionSurvivesRelaunch() throws {
         let directory = try temporaryDirectory()
         let url = directory.appendingPathComponent("assessments.json")

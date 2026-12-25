@@ -102,6 +102,74 @@ final class AssessmentEngineTests: XCTestCase {
         }
     }
 
+    func testInvalidReadingsAreUnavailableInsteadOfReceivingScores() {
+        for number in [Double.nan, .infinity, -.infinity] {
+            let invalid = [
+                AssessmentEngine.lightResult(lux: number, contrastRatio: 1),
+                AssessmentEngine.lightResult(lux: 500, contrastRatio: number),
+                AssessmentEngine.noiseResult(decibels: number, isCalibrated: true),
+                AssessmentEngine.stabilityResult(vibrationRMS: number, tiltDegrees: 0),
+                AssessmentEngine.stabilityResult(vibrationRMS: 0, tiltDegrees: number)
+            ]
+            for result in invalid {
+                XCTAssertNil(result.score)
+                XCTAssertNil(result.value)
+            }
+        }
+        XCTAssertNil(AssessmentEngine.lightResult(lux: -1, contrastRatio: 1).score)
+        XCTAssertNil(AssessmentEngine.lightResult(lux: 100, contrastRatio: -1).score)
+        XCTAssertNil(AssessmentEngine.stabilityResult(vibrationRMS: -1, tiltDegrees: 0).score)
+        XCTAssertNil(AssessmentEngine.lightResult(lux: .greatestFiniteMagnitude, contrastRatio: 1).score)
+        XCTAssertNil(AssessmentEngine.noiseResult(decibels: .greatestFiniteMagnitude, isCalibrated: false).score)
+    }
+
+    func testChecklistDetailUsesTheRightCountOrderInEachLanguage() {
+        var checks = Array(ErgonomicCheck.defaults.prefix(3))
+        checks[0].isSatisfied = true
+        let result = AssessmentEngine.ergonomicsResult(checks: checks)
+        XCTAssertEqual(result.score, 33)
+        XCTAssertEqual(result.detail, L10n.text("3項目中1項目を確認しました。", "1 of 3 checks satisfied."))
+    }
+
+    func testLegacyExtremeValueDoesNotRequireAForcedIntegerConversion() throws {
+        let metric = MetricResult(
+            kind: .light, value: Double.greatestFiniteMagnitude, unit: "lx", score: 100,
+            summary: "", detail: "", confidence: .estimated, sourceIDs: []
+        )
+        let stored = try JSONEncoder().encode(metric)
+        let reloaded = try JSONDecoder().decode(MetricResult.self, from: stored)
+        XCTAssertEqual(reloaded.valueLabel, L10n.text("未測定", "Not measured"))
+        XCTAssertNil(reloaded.usableScore)
+        XCTAssertEqual(reloaded.score, 100)
+        XCTAssertEqual(AssessmentEngine.lightResult(lux: 300.5, contrastRatio: 1).valueLabel, "301 lx")
+        XCTAssertEqual(AssessmentEngine.stabilityResult(vibrationRMS: 0.005, tiltDegrees: 1).valueLabel, "0.005 g RMS")
+    }
+
+    func testAnOutOfRangeScoreCannotDistortTheWeightedResult() {
+        let invalid = metric(kind: .light, score: Int.max, confidence: .estimated)
+        let valid = metric(kind: .ergonomics, score: 60, confidence: .guidance)
+        let result = AssessmentEngine.assessment(metrics: [invalid, valid], checks: [])
+        XCTAssertEqual(result.score, 60)
+        XCTAssertFalse(result.hasSufficientCoverage)
+    }
+
+    func testMissingOrImpossibleLegacyValuesDoNotCountAsMeasurements() {
+        for (kind, value): (MetricKind, Double?) in [
+            (.light, nil), (.light, -1), (.stability, -0.1),
+            (.noise, nil), (.ergonomics, -1), (.ergonomics, 101)
+        ] {
+            let saved = MetricResult(
+                kind: kind, value: value, unit: "", score: 100,
+                summary: "", detail: "", confidence: .estimated, sourceIDs: []
+            )
+            XCTAssertNil(saved.usableScore)
+            XCTAssertEqual(saved.valueLabel, L10n.text("未測定", "Not measured"))
+            XCTAssertEqual(saved.value, value)
+        }
+        XCTAssertEqual(AssessmentEngine.lightResult(lux: 0, contrastRatio: 1).usableScore, 0)
+        XCTAssertNotNil(AssessmentEngine.noiseResult(decibels: -1, isCalibrated: true).usableScore)
+    }
+
     func testLightAtMinimumGuidelineGetsFullIlluminationScore() {
         let result = AssessmentEngine.lightResult(lux: 300, contrastRatio: 1.5)
         XCTAssertEqual(result.score, 100)

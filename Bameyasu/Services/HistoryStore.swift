@@ -57,6 +57,11 @@ final class HistoryStore: ObservableObject {
     func add(_ assessment: EnvironmentAssessment) -> Bool {
         loadIfNeeded()
         guard isLoaded else { return false }
+        // A second tap on the same result must not evict a different check
+        // or give two rows the same identity. Never overwrite a conflicting ID.
+        if let existing = assessments.first(where: { $0.id == assessment.id }) {
+            return existing == assessment
+        }
         var updated = Array(assessments.prefix(99))
         updated.insert(assessment, at: 0)
         return save(updated)
@@ -64,6 +69,7 @@ final class HistoryStore: ObservableObject {
 
     func delete(at offsets: IndexSet) -> Bool {
         guard isLoaded, offsets.allSatisfy(assessments.indices.contains) else { return false }
+        guard !offsets.isEmpty else { return true }
         var updated = assessments
         updated.remove(atOffsets: offsets)
         return save(updated)

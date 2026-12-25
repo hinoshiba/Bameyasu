@@ -74,15 +74,30 @@ struct MetricResult: Identifiable, Codable, Equatable, Sendable {
         self.sourceIDs = sourceIDs
     }
 
-    var valueLabel: String {
-        guard let value else { return L10n.text("未測定", "Not measured") }
-        if kind == .ergonomics {
-            return "\(Int(value.rounded()))%"
+    /// A saved check may come from an older writer. Keep the original record
+    /// intact but do not present an invalid number as usable evidence.
+    private var measuredValue: Double? {
+        guard let value, value.isFinite else { return nil }
+        switch kind {
+        case .light, .stability: return value >= 0 ? value : nil
+        case .ergonomics: return (0...100).contains(value) ? value : nil
+        case .noise: return value
         }
+    }
+
+    var usableScore: Int? {
+        guard let score, (0...100).contains(score), let value = measuredValue,
+              kind == .stability || Int(exactly: value.rounded()) != nil else { return nil }
+        return score
+    }
+
+    var valueLabel: String {
+        guard let value = measuredValue else { return L10n.text("未測定", "Not measured") }
         if kind == .stability {
             return String(format: "%.3f %@", value, unit)
         }
-        return "\(Int(value.rounded())) \(unit)"
+        guard let rounded = Int(exactly: value.rounded()) else { return L10n.text("未測定", "Not measured") }
+        return kind == .ergonomics ? "\(rounded)%" : "\(rounded) \(unit)"
     }
 }
 
@@ -147,8 +162,9 @@ extension EnvironmentAssessment {
     /// The overall readiness value is shown only when both core inputs exist.
     /// Optional sound and non-scored vibration never substitute for missing core evidence.
     var hasSufficientCoverage: Bool {
-        metrics.contains { $0.kind == .light && $0.score != nil }
-            && metrics.contains { $0.kind == .ergonomics && $0.score != nil }
+        (0...100).contains(score)
+            && metrics.contains { $0.kind == .light && $0.usableScore != nil }
+            && metrics.contains { $0.kind == .ergonomics && $0.usableScore != nil }
     }
 }
 

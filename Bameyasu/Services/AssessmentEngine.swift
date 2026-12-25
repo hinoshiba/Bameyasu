@@ -2,6 +2,8 @@ import Foundation
 
 enum AssessmentEngine {
     static func lightResult(lux: Double, contrastRatio: Double) -> MetricResult {
+        guard lux >= 0, Int(exactly: lux.rounded()) != nil,
+              contrastRatio.isFinite, contrastRatio >= 0 else { return invalidReading(.light) }
         let illuminationScore: Double
         switch lux {
         case ..<150:
@@ -49,6 +51,7 @@ enum AssessmentEngine {
     }
 
     static func noiseResult(decibels: Double, isCalibrated: Bool) -> MetricResult {
+        guard Int(exactly: decibels.rounded()) != nil else { return invalidReading(.noise) }
         let score: Int
         switch decibels {
         case ...45: score = 100
@@ -88,6 +91,9 @@ enum AssessmentEngine {
     }
 
     static func stabilityResult(vibrationRMS: Double, tiltDegrees: Double) -> MetricResult {
+        guard vibrationRMS.isFinite, vibrationRMS >= 0, tiltDegrees.isFinite else {
+            return invalidReading(.stability)
+        }
         let score: Int
         switch vibrationRMS {
         case ...0.006: score = 100
@@ -112,7 +118,7 @@ enum AssessmentEngine {
     }
 
     static func ergonomicsResult(checks: [ErgonomicCheck]) -> MetricResult {
-        let satisfied = checks.filter(\.isSatisfied).count
+        let satisfied = checks.reduce(0) { $0 + ($1.isSatisfied ? 1 : 0) }
         let ratio = checks.isEmpty ? 0 : Double(satisfied) / Double(checks.count)
         let score = Int((ratio * 100).rounded())
         return MetricResult(
@@ -121,10 +127,18 @@ enum AssessmentEngine {
             unit: "%",
             score: score,
             summary: score >= 85 ? L10n.text("無理の少ない配置です", "Layout reduces strain") : L10n.text("調整できる項目があります", "A few adjustments can help"),
-            detail: L10n.formatted("%d項目中%d項目を確認しました。", "%d of %d checks are satisfied.", checks.count, satisfied),
+            detail: L10n.formatted(
+                "%d項目中%d項目を確認しました。", "%2$d of %1$d checks satisfied.", checks.count, satisfied
+            ),
             confidence: .guidance,
             sourceIDs: ["mhlw-display-work", "osha-monitor"]
         )
+    }
+
+    private static func invalidReading(_ kind: MetricKind) -> MetricResult {
+        unavailable(kind: kind, reason: L10n.text(
+            "有効な測定値を取得できませんでした。", "No valid reading was available."
+        ))
     }
 
     static func unavailable(kind: MetricKind, reason: String) -> MetricResult {
@@ -147,7 +161,7 @@ enum AssessmentEngine {
         var availableWeight = 0.0
 
         for metric in metrics {
-            guard let score = metric.score, let weight = weights[metric.kind] else { continue }
+            guard let score = metric.usableScore, let weight = weights[metric.kind] else { continue }
             if metric.kind == .noise && metric.confidence != .calibrated { continue }
             total += Double(score) * weight
             availableWeight += weight
@@ -162,7 +176,7 @@ enum AssessmentEngine {
         var items: [Recommendation] = []
 
         for metric in metrics.sorted(by: { ($0.score ?? 101) < ($1.score ?? 101) }) {
-            guard let score = metric.score, score < 85 else { continue }
+            guard let score = metric.usableScore, score < 85 else { continue }
             switch metric.kind {
             case .light:
                 items.append(Recommendation(
