@@ -262,11 +262,9 @@ private struct FocusTimerCard: View {
         .task(id: scenePhase == .active ? countdown.deadline : nil) {
             guard scenePhase == .active, let deadline = countdown.deadline else { return }
             while !Task.isCancelled, countdown.deadline == deadline {
-                let instant = Date()
-                countdown.refresh(at: instant)
-                guard countdown.isRunning else { return }
+                guard let delay = countdown.refresh(at: .now) else { return }
                 do {
-                    try await Task.sleep(for: .seconds(min(1, deadline.timeIntervalSince(instant))))
+                    try await Task.sleep(for: .seconds(delay))
                 } catch {
                     return
                 }

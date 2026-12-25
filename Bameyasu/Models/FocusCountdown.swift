@@ -21,15 +21,21 @@ struct FocusCountdown {
         }
     }
 
-    mutating func refresh(at now: Date) {
-        guard let deadline else { return }
+    /// Returns the delay until the displayed second changes, or nil when idle.
+    @discardableResult
+    mutating func refresh(at now: Date) -> TimeInterval? {
+        guard let deadline else { return nil }
         let interval = deadline.timeIntervalSince(now)
         guard interval > 0 else {
             self = FocusCountdown()
-            return
+            return nil
         }
         // A delayed wake-up or a period offscreen must not extend the timer.
         // Keep the ring within bounds if the wall clock moves backwards.
         secondsRemaining = Int(min(interval, TimeInterval(Self.duration)).rounded(.up))
+
+        // Rejoin the original second boundaries after a late wake or resume.
+        // If the clock moved backwards, still check for corrections once a second.
+        return min(1, interval - Double(secondsRemaining - 1))
     }
 }
