@@ -87,6 +87,65 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyDuplicatesKeepTheirOriginalIDsAndCanBeDeletedIndividually() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let first = assessment(2)
+        let different = EnvironmentAssessment(
+            id: first.id, measuredAt: first.measuredAt, score: 72,
+            metrics: [], recommendations: [], checks: []
+        )
+        let records = [first, different, first, assessment(1)]
+        try writeLegacyHistory(records, at: url)
+        let saved = try Data(contentsOf: url)
+        let store = HistoryStore(directory: directory)
+        XCTAssertEqual(store.assessments, records)
+        let displayed = store.rows
+        XCTAssertEqual(Set(displayed.map(\.id)).count, records.count)
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+
+        // An insertion changes the offsets while an old list is still visible.
+        let added = assessment(3)
+        XCTAssertTrue(store.add(added))
+        XCTAssertTrue(store.delete(at: [1], from: displayed))
+        let expected = [added, first, first, records[3]]
+        XCTAssertEqual(store.assessments, expected)
+        XCTAssertEqual(Array(store.rows.dropFirst().map(\.id)), [displayed[0].id, displayed[2].id, displayed[3].id])
+
+        let current = try Data(contentsOf: url)
+        XCTAssertFalse(store.delete(at: [0, 1], from: displayed))
+        XCTAssertEqual(try Data(contentsOf: url), current)
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, expected)
+    }
+
+    @MainActor
+    func testTrendUsesDistinctRowsAndOnlyTheLatestFourteenCompleteChecks() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let sharedID = UUID()
+        let metrics = [MetricKind.light, .ergonomics].map { kind in
+            MetricResult(
+                kind: kind, value: 80, unit: "", score: 80, summary: "", detail: "",
+                confidence: .estimated, sourceIDs: []
+            )
+        }
+        let records = (0..<40).map { index in
+            EnvironmentAssessment(
+                id: sharedID, measuredAt: assessment(index).measuredAt, score: index,
+                metrics: index.isMultiple(of: 2) ? metrics : [], recommendations: [], checks: []
+            )
+        }
+        try writeLegacyHistory(records, at: url)
+        let store = HistoryStore(directory: directory)
+        XCTAssertEqual(store.trend.map(\.assessment.score), Array(stride(from: 12, through: 38, by: 2)))
+        XCTAssertEqual(Set(store.trend.map(\.id)).count, 14)
+        XCTAssertTrue(store.delete(at: [1]))
+        XCTAssertEqual(store.trend.map(\.assessment.score), Array(stride(from: 10, through: 36, by: 2)))
+        XCTAssertTrue(store.delete(at: IndexSet(store.rows.indices)))
+        XCTAssertTrue(store.trend.isEmpty)
+    }
+
+    @MainActor
     func testRepeatedSavePreservesTheOldestCheckAndRejectsConflictingIDs() throws {
         let directory = try temporaryDirectory()
         let url = directory.appendingPathComponent("assessments.json")
