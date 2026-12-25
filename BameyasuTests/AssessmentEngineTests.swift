@@ -52,6 +52,31 @@ final class AssessmentEngineTests: XCTestCase {
         }
     }
 
+    func testAQuietFirstBufferNeverInheritsEarlierAudio() throws {
+        for rate in [44_100.0, 48_000.0] {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32))
+            let samples = try XCTUnwrap(pcm.floatChannelData?.pointee)
+            pcm.frameLength = 32
+            let run = MeasurementRun(SoundReading.empty)
+            let tap = SoundTap(sampleRate: rate, trim: 0, run: run)
+
+            for frame in 0..<32 { samples[frame] = 0.5 }
+            tap.receive(pcm)
+            XCTAssertEqual(run.snapshot, .empty)
+            run.start()
+            for frame in 0..<32 { samples[frame] = 0 }
+            tap.receive(pcm)
+            var expected = SoundLevelWindow()
+            XCTAssertEqual(run.snapshot, expected.append(dbfs: -140, trim: 0))
+            run.stop()
+            let last = run.snapshot
+            samples[0] = 0.25
+            tap.receive(pcm)
+            XCTAssertEqual(run.snapshot, last)
+        }
+    }
+
     func testTapRetainsWindowWhileUIReadsAndRejectsPublicationAfterStop() throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1))
