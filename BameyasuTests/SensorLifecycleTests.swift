@@ -337,11 +337,11 @@ final class SensorLifecycleTests: XCTestCase {
         let permission = PendingPermission(notifications: [firstRequest, secondRequest])
         let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: permission.request))
         coordinator.begin()
-        coordinator.measureCurrent()
+        coordinator.measure(try XCTUnwrap(coordinator.availableStep))
         let previous = try XCTUnwrap(coordinator.measurementTask)
         await fulfillment(of: [firstRequest], timeout: 3)
         coordinator.cancel()
-        coordinator.measureCurrent()
+        coordinator.measure(try XCTUnwrap(coordinator.availableStep))
         let current = try XCTUnwrap(coordinator.measurementTask)
         await fulfillment(of: [secondRequest], timeout: 3)
 
@@ -391,14 +391,69 @@ final class SensorLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testOldControlsCannotStartOrSkipAnotherSensor() throws {
+        let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: { false }))
+        defer { coordinator.cancel() }
+        XCTAssertNil(coordinator.availableStep)
+        coordinator.begin()
+        for stage in [ScanCoordinator.Stage.light, .noise, .stability] {
+            XCTAssertEqual(coordinator.stage, stage)
+            let visible = try XCTUnwrap(coordinator.availableStep)
+            coordinator.skip(visible)
+            let next = coordinator.stage
+            XCTAssertNotEqual(stage, next)
+            let results = coordinator.results.map(\.kind)
+            coordinator.measure(visible)
+            coordinator.skip(visible)
+            coordinator.begin()
+            XCTAssertEqual(coordinator.stage, next)
+            XCTAssertEqual(coordinator.results.map(\.kind), results)
+            XCTAssertFalse(coordinator.isMeasuring)
+            XCTAssertNil(coordinator.measurementTask)
+        }
+        XCTAssertEqual(coordinator.results.map(\.kind), [.light, .noise, .stability])
+        XCTAssertEqual(coordinator.stage, .ergonomics)
+        XCTAssertNil(coordinator.availableStep)
+        coordinator.finishErgonomics()
+        coordinator.begin()
+        XCTAssertEqual(coordinator.stage, .result)
+        XCTAssertNotNil(coordinator.assessment)
+    }
+
+    @MainActor
+    func testCancelRetiresTheDisplayedStepEvenWhenTheSensorIsUnchanged() throws {
+        let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: { false }))
+        defer { coordinator.cancel() }
+        coordinator.begin()
+        let original = try XCTUnwrap(coordinator.availableStep)
+        coordinator.cancel()
+        coordinator.measure(original)
+        coordinator.skip(original)
+        XCTAssertEqual(coordinator.stage, .light)
+        XCTAssertTrue(coordinator.results.isEmpty)
+        XCTAssertNil(coordinator.measurementTask)
+        let retry = try XCTUnwrap(coordinator.availableStep)
+        XCTAssertNotEqual(retry, original)
+        coordinator.measure(retry)
+        XCTAssertTrue(coordinator.isMeasuring)
+        XCTAssertNil(coordinator.availableStep)
+        coordinator.cancel()
+        coordinator.measure(retry)
+        XCTAssertNil(coordinator.measurementTask)
+        coordinator.skip(try XCTUnwrap(coordinator.availableStep))
+        XCTAssertEqual(coordinator.stage, .noise)
+    }
+
+    @MainActor
     func testImmediateSkipAndSecondTapCannotRaceWithStartup() async throws {
         let coordinator = ScanCoordinator(lightMeter: LightMeter(requestAccess: { false }))
         coordinator.begin()
-        coordinator.measureCurrent()
+        let step = try XCTUnwrap(coordinator.availableStep)
+        coordinator.measure(step)
         XCTAssertTrue(coordinator.isMeasuring)
-        coordinator.skipCurrent()
+        coordinator.skip(step)
         XCTAssertEqual(coordinator.stage, .light)
-        coordinator.measureCurrent()
+        coordinator.measure(step)
         let task = try XCTUnwrap(coordinator.measurementTask)
         coordinator.cancel()
         await task.value

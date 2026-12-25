@@ -182,10 +182,10 @@ struct GuidedScanView: View {
                             ProgressView()
                                 .controlSize(.small)
                         }
-                    } else {
+                    } else if let step = coordinator.availableStep {
                         VStack(spacing: 10) {
                             Button {
-                                coordinator.measureCurrent()
+                                coordinator.measure(step)
                             } label: {
                                 Label(L10n.text("この項目を測る", "Measure this item"), systemImage: "play.fill")
                                     .font(.headline)
@@ -196,7 +196,7 @@ struct GuidedScanView: View {
                             .tint(WorkspaceColor.ember)
 
                             Button(L10n.text("今回はスキップ", "Skip this time")) {
-                                coordinator.skipCurrent()
+                                coordinator.skip(step)
                             }
                             .font(.subheadline)
                         }
