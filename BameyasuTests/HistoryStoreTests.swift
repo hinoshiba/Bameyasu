@@ -72,6 +72,103 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedSaveDoesNotConfirmADeletedRecord() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let store = HistoryStore(directory: directory)
+        let result = assessment(42)
+        XCTAssertTrue(store.add(result))
+        XCTAssertTrue(store.add(result))
+        try FileManager.default.removeItem(at: url)
+
+        XCTAssertFalse(store.add(result))
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(store.add(result))
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [result])
+    }
+
+    @MainActor
+    func testAnOlderStoreCannotReplaceANewHistoryOrDeleteFromAReplacement() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let first = HistoryStore(directory: directory)
+        let second = HistoryStore(directory: directory)
+        let saved = assessment(1)
+        let later = assessment(2)
+        XCTAssertTrue(first.add(saved))
+        let original = try Data(contentsOf: url)
+        XCTAssertFalse(second.add(later))
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(second.assessments, [saved])
+        XCTAssertTrue(second.add(later))
+        let changed = try Data(contentsOf: url)
+        let displayed = first.rows
+        XCTAssertFalse(first.delete(at: [0], from: displayed))
+        XCTAssertEqual(try Data(contentsOf: url), changed)
+        XCTAssertEqual(first.assessments, [later, saved])
+        XCTAssertFalse(first.delete(at: [0], from: displayed))
+        XCTAssertTrue(first.delete(at: [0], from: first.rows))
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [saved])
+    }
+
+    @MainActor
+    func testUnreadableReplacementAndExternalRemovalDoNotResurrectOldChecks() throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("assessments.json")
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.add(assessment(1)))
+        let unknown = Data("preserve".utf8)
+        try unknown.write(to: url)
+        XCTAssertFalse(store.add(assessment(2)))
+        XCTAssertEqual(store.loadState, .unrecognizedFormat)
+        XCTAssertEqual(try Data(contentsOf: url), unknown)
+        try FileManager.default.removeItem(at: url)
+        store.loadIfNeeded()
+        XCTAssertTrue(store.isLoaded)
+        XCTAssertTrue(store.assessments.isEmpty)
+        XCTAssertTrue(store.add(assessment(3)))
+        try FileManager.default.removeItem(at: url)
+        XCTAssertFalse(store.delete(at: [0]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(store.assessments.isEmpty)
+        let fresh = assessment(4)
+        XCTAssertTrue(store.add(fresh))
+        XCTAssertEqual(HistoryStore(directory: directory).assessments, [fresh])
+    }
+
+    @MainActor
+    func testHistoryRejectsRedirectedFilesAndDirectoriesBeforeReadingOrWriting() throws {
+        let root = try temporaryDirectory()
+        let folder = root.appendingPathComponent("History", isDirectory: true)
+        let other = root.appendingPathComponent("Other", isDirectory: true)
+        let file = folder.appendingPathComponent("assessments.json")
+        let target = other.appendingPathComponent("assessments.json")
+        let manager = FileManager.default
+        try manager.createDirectory(at: other, withIntermediateDirectories: false)
+        let saved = assessment(1)
+        try writeLegacyHistory([saved], at: target)
+        let original = try Data(contentsOf: target)
+        let store = HistoryStore(directory: folder)
+        XCTAssertTrue(store.isLoaded)
+        try manager.createSymbolicLink(at: folder, withDestinationURL: other)
+        XCTAssertFalse(HistoryStore(directory: folder).isLoaded)
+        XCTAssertFalse(store.add(assessment(2)))
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        try manager.removeItem(at: folder)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        for destination in [target, root.appendingPathComponent("missing")] {
+            try manager.createSymbolicLink(at: file, withDestinationURL: destination)
+            XCTAssertFalse(HistoryStore(directory: folder).isLoaded)
+            XCTAssertFalse(store.add(assessment(3)))
+            XCTAssertTrue(try file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
+            try manager.removeItem(at: file)
+        }
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertTrue(store.add(saved))
+    }
+
+    @MainActor
     func testUnreadableHistoryIsPreservedWhenSavingAnotherCheck() throws {
         let directory = try temporaryDirectory()
         let url = directory.appendingPathComponent("assessments.json")
