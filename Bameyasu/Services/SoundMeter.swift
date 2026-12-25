@@ -16,7 +16,7 @@ final class SoundMeter: ObservableObject {
 
     private let engine = AVAudioEngine()
     private var levels = SoundLevelWindow()
-    private var generation: UInt64 = 0
+    private var starts = SensorStartGate()
 
     private let requestAccess: @MainActor () async -> Bool
 
@@ -32,12 +32,11 @@ final class SoundMeter: ObservableObject {
 
     func start(calibrationTrim: Double) async throws {
         guard !isRunning else { return }
-        try Task.checkCancellation()
-        generation &+= 1
-        let currentGeneration = generation
+        let currentGeneration = try starts.begin()
+        defer { starts.finish(currentGeneration) }
         let granted = await requestAccess()
         try Task.checkCancellation()
-        guard generation == currentGeneration else { throw CancellationError() }
+        guard starts.generation == currentGeneration else { throw CancellationError() }
         guard granted else { throw SensorStartError.permissionDenied }
         reading = .empty
         levels = SoundLevelWindow()
@@ -64,7 +63,7 @@ final class SoundMeter: ObservableObject {
             input.installTap(onBus: 0, bufferSize: 2_048, format: format) { [weak self] buffer, _ in
                 guard let dbfs = analyzer.level(in: buffer) else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning, self.generation == currentGeneration else { return }
+                    guard let self, self.isRunning, self.starts.generation == currentGeneration else { return }
                     self.reading = self.levels.append(dbfs: dbfs, trim: calibrationTrim)
                 }
             }
@@ -85,7 +84,7 @@ final class SoundMeter: ObservableObject {
     }
 
     func stop() {
-        generation &+= 1
+        starts.cancel()
         guard isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
