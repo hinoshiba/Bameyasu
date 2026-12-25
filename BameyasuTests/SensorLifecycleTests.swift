@@ -133,10 +133,17 @@ final class SensorLifecycleTests: XCTestCase {
         XCTAssertFalse(LightContrast.supportsLayout(width: 8, height: 8, rowBytes: 7))
         XCTAssertFalse(LightContrast.supportsLayout(width: 8, height: 2, rowBytes: Int.max))
         XCTAssertFalse(LightContrast.supportsLayout(width: Int.max / 255 + 1, height: 1, rowBytes: Int.max))
+
+        let safeWidth = (Int.max / 255) / 3
+        let safeStride = Int.max / 3
+        XCTAssertTrue(LightContrast.supportsLayout(width: safeWidth, height: 3, rowBytes: safeStride))
+        XCTAssertFalse(LightContrast.supportsLayout(width: safeWidth + 1, height: 3, rowBytes: safeStride))
+        XCTAssertFalse(LightContrast.supportsLayout(width: safeWidth, height: 3, rowBytes: safeStride + 1))
     }
 
     func testWhiteAndBlackLumaSamplesDoNotWrapOrIncludeRowPadding() throws {
-        for (width, height) in [(6, 6), (192, 144), (352, 288), (640, 480)] {
+        let sizes = [(2, 2), (2, 28), (32, 2), (6, 6), (192, 144), (352, 288), (640, 480), (704, 604)]
+        for (width, height) in sizes {
             var buffer: CVPixelBuffer?
             XCTAssertEqual(CVPixelBufferCreate(
                 kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -168,8 +175,9 @@ final class SensorLifecycleTests: XCTestCase {
 
     func testPaddedLumaRowsAndSmallImagesMatchReference() throws {
         let sizes = [
-            (2, 2), (4, 6), (6, 12), (8, 10), (34, 28), (192, 144),
-            (320, 240), (352, 288), (638, 464), (640, 480), (1280, 720), (1920, 1080)
+            (2, 2), (2, 20), (26, 2), (4, 6), (6, 12), (8, 10), (34, 28), (192, 144),
+            (320, 240), (352, 288), (414, 320), (514, 360), (638, 464), (640, 480),
+            (730, 604), (768, 640), (1280, 720), (1920, 1080)
         ]
         for (width, height) in sizes {
             var buffer: CVPixelBuffer?

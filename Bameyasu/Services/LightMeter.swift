@@ -243,15 +243,20 @@ enum LightContrast {
             for xFraction in fractions {
                 let x = Int(Double(width) * xFraction)
                 let columns = max(0, x - radius)..<min(width, x + radius)
+                // supportsLayout already bounds the sum of the entire white plane.
+                // Each sample visits every pixel in its rectangle at most once.
                 var sum = 0
                 for row in rows {
                     let start = bytes + row * rowBytes + columns.lowerBound
-                    sum += rowSum(start, count: columns.count)
+                    sum &+= rowSum(start, count: columns.count)
                 }
                 let average = Double(sum) / Double(rows.count * columns.count)
                 minimum = min(minimum, average)
                 maximum = max(maximum, average)
+                // If the radius covers this entire axis, all three samples coincide.
+                if width <= radius { break }
             }
+            if height <= radius { break }
         }
         return maximum / max(12, minimum)
     }
@@ -265,24 +270,31 @@ enum LightContrast {
 
     private static func rowSum(_ start: UnsafePointer<UInt8>, count: Int) -> Int {
         // A sample may start between aligned addresses. Widen before adding
-        // (8 × 255 fits in UInt16) and never read padding or adjacent samples.
+        // (16 × 255 fits in UInt16) and never read padding or adjacent samples.
         var sum = 0
         var i = 0
-        while i + 8 <= count {
+        while i + 16 <= count {
+            let pixels = UnsafeRawPointer(start + i).loadUnaligned(as: SIMD16<UInt8>.self)
+            sum += Int(SIMD16<UInt16>(truncatingIfNeeded: pixels).wrappedSum())
+            i += 16
+        }
+        // The low four bits give the exact remainder after the 16-byte chunks.
+        if count & 8 != 0 {
             let pixels = UnsafeRawPointer(start + i).loadUnaligned(as: SIMD8<UInt8>.self)
             sum += Int(SIMD8<UInt16>(truncatingIfNeeded: pixels).wrappedSum())
             i += 8
         }
-        if i + 4 <= count {
+        if count & 4 != 0 {
             let pixels = UnsafeRawPointer(start + i).loadUnaligned(as: SIMD4<UInt8>.self)
             sum += Int(SIMD4<UInt16>(truncatingIfNeeded: pixels).wrappedSum())
             i += 4
         }
-        if i + 2 <= count {
+        if count & 3 == 0 { return sum }
+        if count & 2 != 0 {
             sum += Int(start[i]) + Int(start[i + 1])
             i += 2
         }
-        if i < count { sum += Int(start[i]) }
+        if count & 1 != 0 { sum += Int(start[i]) }
         return sum
     }
 }
