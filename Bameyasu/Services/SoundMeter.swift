@@ -62,9 +62,7 @@ final class SoundMeter: ObservableObject {
             let analyzer = SoundAnalyzer(sampleRate: format.sampleRate)
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 2_048, format: format) { [weak self] buffer, _ in
-                guard let channel = buffer.floatChannelData?.pointee,
-                      let dbfs = analyzer.level(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-                else { return }
+                guard let dbfs = analyzer.level(in: buffer) else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.generation == currentGeneration else { return }
                     self.reading = self.levels.append(dbfs: dbfs, trim: calibrationTrim)
@@ -112,53 +110,70 @@ struct SoundLevelWindow {
     }
 }
 
+extension SoundAnalyzer {
+    func level(in buffer: AVAudioPCMBuffer) -> Double? {
+        guard let firstChannel = buffer.floatChannelData?.pointee else { return nil }
+        // AVAudioPCMBuffer spaces consecutive frames by stride in interleaved formats.
+        let stride = buffer.stride
+        let (count, overflow) = Int(buffer.frameLength).multipliedReportingOverflow(by: stride)
+        guard stride > 0, !overflow else { return nil }
+        return level(UnsafeBufferPointer(start: firstChannel, count: count), frameStride: stride)
+    }
+}
+
 final class SoundAnalyzer {
     private let applyAWeighting: Bool
+    private var filter = AWeighting()
 
     init(sampleRate: Double) {
         applyAWeighting = abs(sampleRate - 48_000) < 100
     }
 
     func level(_ samples: UnsafeBufferPointer<Float>) -> Double? {
-        guard !samples.isEmpty else { return nil }
-        var energy = 0.0
-        for sample in samples {
-            let input = Double(sample)
-            let weighted = applyAWeighting ? process(input) : input
-            energy += weighted * weighted
-        }
-        return 20 * log10(max(sqrt(energy / Double(samples.count)), 0.000_000_1))
+        level(samples, frameStride: 1)
     }
 
+    fileprivate func level(_ samples: UnsafeBufferPointer<Float>, frameStride: Int) -> Double? {
+        guard !samples.isEmpty, frameStride > 0, samples.count.isMultiple(of: frameStride) else { return nil }
+        // Keep history local to a buffer. A bad reading must not poison the next buffer.
+        var next = filter
+        var energy = 0.0
+        for index in stride(from: 0, to: samples.count, by: frameStride) {
+            let input = Double(samples[index])
+            let weighted = applyAWeighting ? next.process(input) : input
+            energy += weighted * weighted
+        }
+        guard energy.isFinite else { return nil }
+        if applyAWeighting { filter = next }
+        let frames = samples.count / frameStride
+        return 20 * log10(max(sqrt(energy / Double(frames)), 0.000_000_1))
+    }
 
     // Bilinear-transform coefficients for an IEC A-weighting curve at 48 kHz.
     // The filter shapes frequency response only; it does not calibrate SPL.
-    private let numerator = [
-        0.2343017923, -0.4686035846, -0.2343017923,
-        0.9372071692, -0.2343017923, -0.4686035846, 0.2343017923
-    ]
-    private let denominator = [
-        1.0, -4.1130434088, 6.5531217527, -4.9908492942,
-        1.7857373029, -0.2461905953, 0.0112242500
-    ]
-    private var inputHistory = Array(repeating: 0.0, count: 7)
-    private var outputHistory = Array(repeating: 0.0, count: 7)
+    private struct AWeighting {
+        // Six previous inputs and outputs, newest first. Preserve summation order.
+        private var x = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        private var y = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    private func process(_ sample: Double) -> Double {
-        for index in stride(from: inputHistory.count - 1, through: 1, by: -1) {
-            inputHistory[index] = inputHistory[index - 1]
-            outputHistory[index] = outputHistory[index - 1]
-        }
-        inputHistory[0] = sample
+        mutating func process(_ sample: Double) -> Double {
+            var output = 0.2343017923 * sample
+            output += -0.4686035846 * x.0
+            output += -0.2343017923 * x.1
+            output +=  0.9372071692 * x.2
+            output += -0.2343017923 * x.3
+            output += -0.4686035846 * x.4
+            output +=  0.2343017923 * x.5
+            output -= -4.1130434088 * y.0
+            output -=  6.5531217527 * y.1
+            output -= -4.9908492942 * y.2
+            output -=  1.7857373029 * y.3
+            output -= -0.2461905953 * y.4
+            output -=  0.0112242500 * y.5
 
-        var output = 0.0
-        for index in numerator.indices {
-            output += numerator[index] * inputHistory[index]
+            x = (sample, x.0, x.1, x.2, x.3, x.4)
+            y = (output, y.0, y.1, y.2, y.3, y.4)
+            return output
         }
-        for index in 1..<denominator.count {
-            output -= denominator[index] * outputHistory[index]
-        }
-        outputHistory[0] = output
-        return output
     }
 }

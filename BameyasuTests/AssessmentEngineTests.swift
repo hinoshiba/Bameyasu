@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Bameyasu
 
@@ -31,6 +32,74 @@ final class AssessmentEngineTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(silence.withUnsafeBufferPointer(weighted.level)), -140)
         let fresh = SoundAnalyzer(sampleRate: 48_000)
         XCTAssertEqual(silence.withUnsafeBufferPointer(fresh.level), -140)
+    }
+
+    func testSoundFilterMatchesReferenceAcrossRateBoundariesAndBufferSizes() throws {
+        // The original direct-form filter is a reference for arithmetic order and continuity.
+        let numerator = [0.2343017923, -0.4686035846, -0.2343017923, 0.9372071692,
+                         -0.2343017923, -0.4686035846, 0.2343017923]
+        let denominator = [1.0, -4.1130434088, 6.5531217527, -4.9908492942,
+                           1.7857373029, -0.2461905953, 0.0112242500]
+        let sizes = [1, 2, 6, 7, 8, 13, 512, 2_048, 127, 1]
+        for rate in [47_900.0, 47_900.01, 48_000.0, 48_099.99, 48_100.0] {
+            let analyzer = SoundAnalyzer(sampleRate: rate)
+            var x = Array(repeating: 0.0, count: 7)
+            var y = x
+            for size in sizes {
+                let samples = (0..<size).map { Float(($0 * 37) % 97 - 48) / 128 }
+                var energy = 0.0
+                for sample in samples {
+                    var value = Double(sample)
+                    if rate > 47_900 && rate < 48_100 {
+                        x.insert(value, at: 0)
+                        x.removeLast()
+                        y.insert(0, at: 0)
+                        y.removeLast()
+                        for k in 0..<7 { y[0] += numerator[k] * x[k] }
+                        for k in 1..<7 { y[0] -= denominator[k] * y[k] }
+                        value = y[0]
+                    }
+                    energy += value * value
+                }
+                let expected = 20 * log10(max(sqrt(energy / Double(size)), 0.000_000_1))
+                let actual = try XCTUnwrap(samples.withUnsafeBufferPointer(analyzer.level))
+                XCTAssertEqual(actual, expected, accuracy: 1e-10, "rate=\(rate), size=\(size)")
+            }
+        }
+    }
+
+    func testInvalidSoundBufferIsDiscardedWithoutChangingHistory() throws {
+        for rate in [44_100.0, 48_000.0] {
+            let analyzer = SoundAnalyzer(sampleRate: rate)
+            let reference = SoundAnalyzer(sampleRate: rate)
+            let valid: [Float] = [0.125, 0.25, -0.25, 0.0]
+            for invalid in [Float.nan, .infinity, -.infinity] {
+                let bad: [Float] = [-0.5, invalid, 0.5]
+                XCTAssertNil(bad.withUnsafeBufferPointer(analyzer.level))
+                let actual = try XCTUnwrap(valid.withUnsafeBufferPointer(analyzer.level))
+                XCTAssertEqual(actual, valid.withUnsafeBufferPointer(reference.level))
+            }
+        }
+    }
+
+    func testSoundMeterFollowsOnlyFirstChannelAndValidFrames() throws {
+        let samples: [Float] = [0.25, -0.1, 0, 0.5, -0.25]
+        for interleaved in [false, true] {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                                    sampleRate: 48_000, channels: 2, interleaved: interleaved))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+            let analyzer = SoundAnalyzer(sampleRate: format.sampleRate)
+            XCTAssertNil(analyzer.level(in: buffer))
+            buffer.frameLength = AVAudioFrameCount(samples.count)
+            let channels = try XCTUnwrap(buffer.floatChannelData)
+            for index in samples.indices {
+                channels[0][index * buffer.stride] = samples[index]
+                channels[1][index * buffer.stride] = .nan
+            }
+            let expected = SoundAnalyzer(sampleRate: format.sampleRate)
+            XCTAssertEqual(try XCTUnwrap(analyzer.level(in: buffer)),
+                           try XCTUnwrap(samples.withUnsafeBufferPointer(expected.level)))
+        }
     }
 
     func testLightAtMinimumGuidelineGetsFullIlluminationScore() {
