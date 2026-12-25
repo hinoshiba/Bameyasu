@@ -3,6 +3,55 @@ import XCTest
 @testable import Bameyasu
 
 final class SensorLifecycleTests: XCTestCase {
+    func testCancelledCameraRequestsSkipPendingConfigurationAndNativeStart() {
+        for beforeConfiguration in [true, false] {
+            let request = CameraStartRequest()
+            let queued = request
+            if beforeConfiguration { request.cancel() }
+            var preparations = 0
+            let started = queued.perform {
+                preparations += 1
+                request.cancel()
+                return "output"
+            } start: { _ in
+                XCTFail("Starting a cancelled camera request")
+                return true
+            } stop: {
+                XCTFail("An unopened request needs no native teardown")
+            }
+            XCTAssertFalse(started)
+            XCTAssertEqual(preparations, beforeConfiguration ? 0 : 1)
+        }
+    }
+
+    func testCancellationDuringCameraStartCleansUpWithoutCancellingTheNextRun() {
+        let first = CameraStartRequest()
+        let retry = CameraStartRequest()
+        var stops = 0
+        let started = first.perform {
+            "output"
+        } start: { _ in
+            first.cancel()
+            return true
+        } stop: {
+            stops += 1
+        }
+        XCTAssertFalse(started)
+        XCTAssertEqual(stops, 1)
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertTrue(retry.perform(prepare: { 1 }, start: { $0 == 1 }, stop: { stops += 1 }))
+        XCTAssertFalse(retry.isCancelled)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testFailedCameraStartDetachesTheReceiver() {
+        let request = CameraStartRequest()
+        var stops = 0
+        XCTAssertFalse(request.perform(prepare: { 1 }, start: { _ in false }, stop: { stops += 1 }))
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertEqual(stops, 1)
+    }
+
     func testStoppedRunsIgnoreLateSamplesWhileTheNextRunKeepsItsOwnReading() {
         let first = MeasurementRun(LightWindow())
         let firstCallback = first
