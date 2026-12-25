@@ -40,6 +40,9 @@ final class HistoryStore: ObservableObject {
     }
     // Keep a revision for this process only, not a second copy of the history.
     private var loadedRevision: SHA256.Digest?
+    // Sort only for display. Keep occurrence identities in file order so
+    // duplicate assessment IDs still select their own original JSON.
+    private var diskOrder: [Row.ID] = []
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var needsProtectionUpgrade = false
@@ -55,7 +58,7 @@ final class HistoryStore: ObservableObject {
         loadIfNeeded()
     }
 
-    private enum HistoryFileError: Error { case unexpectedLocation }
+    private enum HistoryFileError: Error { case unexpectedLocation, changed, invalidRecords }
 
     private func resourceType(at url: URL) throws -> URLFileResourceType? {
         var current = url
@@ -90,6 +93,7 @@ final class HistoryStore: ObservableObject {
         guard let fileURL else { return }
         do {
             guard let data = try historyData(at: fileURL) else {
+                diskOrder = []
                 rows = []
                 loadedRevision = nil
                 needsProtectionUpgrade = false
@@ -98,9 +102,11 @@ final class HistoryStore: ObservableObject {
             }
             needsProtectionUpgrade = true
             upgradeProtectionIfNeeded()
-            let saved = try decoder.decode([EnvironmentAssessment].self, from: data)
+            let saved = try decoder.decode([EnvironmentAssessment].self, from: Self.utf8History(data))
             loadedRevision = SHA256.hash(data: data)
-            rows = saved.sorted { $0.measuredAt > $1.measuredAt }.map(Row.init)
+            let stored = saved.map(Row.init)
+            diskOrder = stored.map(\.id)
+            rows = stored.sorted { $0.assessment.measuredAt > $1.assessment.measuredAt }
             loadState = .ready
         } catch is DecodingError {
             loadState = .unrecognizedFormat
@@ -119,7 +125,7 @@ final class HistoryStore: ObservableObject {
         if let existing = rows.first(where: { $0.assessment.id == assessment.id }) {
             guard existing.assessment == assessment, let fileURL else { return false }
             // A repeated tap must not report success after an external deletion.
-            return (try? historyIsCurrent(at: fileURL)) == true
+            return (try? currentData(at: fileURL)) != nil
         }
         var updated = Array(rows.prefix(99))
         updated.insert(Row(assessment), at: 0)
@@ -157,27 +163,100 @@ final class HistoryStore: ObservableObject {
 
     // A restore or another writer may have replaced this file while a list
     // was visible. Rebuild the rows and require a fresh action on those rows.
-    private func historyIsCurrent(at url: URL) throws -> Bool {
-        let current = try historyData(at: url).map { SHA256.hash(data: $0) }
-        guard current != loadedRevision else { return true }
-        loadState = .unavailable
-        loadIfNeeded()
-        return false
+    private func currentData(at url: URL) throws -> Data {
+        let data = try historyData(at: url)
+        guard data.map({ SHA256.hash(data: $0) }) == loadedRevision else {
+            loadState = .unavailable
+            loadIfNeeded()
+            throw HistoryFileError.changed
+        }
+        return data ?? Data()
     }
 
     private func save(_ updated: [Row]) -> Bool {
         guard let fileURL else { return false }
         do {
-            guard try historyIsCurrent(at: fileURL) else { return false }
-            let data = try encoder.encode(updated.map(\.assessment))
+            let current = try currentData(at: fileURL)
+            let data = try encodedHistory(updated, current: current)
             try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
             loadedRevision = SHA256.hash(data: data)
             needsProtectionUpgrade = false
+            diskOrder = updated.map(\.id)
             rows = updated
             return true
         } catch {
             return false
         }
+    }
+
+    // JSONDecoder has already validated these exact bytes. Only new rows
+    // need encoding. Preserve unknown properties, numbers and strings on
+    // the immutable rows that survive an edit, without caching a second copy.
+    private func encodedHistory(_ updated: [Row], current: Data) throws -> Data {
+        let source = try Self.utf8History(current)
+        let ranges = try Self.recordRanges(in: source)
+        guard ranges.count == diskOrder.count else { throw HistoryFileError.invalidRecords }
+        let positions = Dictionary(uniqueKeysWithValues: zip(diskOrder, ranges))
+        var data = Data()
+        data.reserveCapacity(source.count)
+        data.append(UInt8(ascii: "["))
+        for row in updated {
+            if data.count > 1 { data.append(UInt8(ascii: ",")) }
+            if let range = positions[row.id] {
+                data.append(source[range])
+            } else {
+                data.append(try encoder.encode(row.assessment))
+            }
+        }
+        data.append(UInt8(ascii: "]"))
+        return data
+    }
+
+    // Each entry is an object. Nested braces inside a string or a child
+    // object do not end the record. Never use this to validate input.
+    private static func recordRanges(in data: Data) throws -> [Range<Int>] {
+        try data.withUnsafeBytes { bytes in
+            var positions: [Range<Int>] = []
+            var start = 0, depth = 0
+            var quoted = false, escaped = false
+            for (index, byte) in bytes.enumerated() {
+                if escaped { escaped = false; continue }
+                switch byte {
+                case UInt8(ascii: "\\") where quoted: escaped = true
+                case UInt8(ascii: "\""): quoted.toggle()
+                case UInt8(ascii: "{") where !quoted:
+                    if depth == 0 { start = index }
+                    depth += 1
+                case UInt8(ascii: "}") where !quoted:
+                    guard depth > 0 else { throw HistoryFileError.invalidRecords }
+                    depth -= 1
+                    if depth == 0 { positions.append(start..<(index + 1)) }
+                default: break
+                }
+            }
+            guard depth == 0, !quoted else { throw HistoryFileError.invalidRecords }
+            return positions
+        }
+    }
+
+    // Our writer always emits UTF-8. The leading whitespace or "[" in a
+    // UTF-16/32 file gives its byte order, including with a byte order mark.
+    // Convert only lossless input, and keep the revision of the original file.
+    private static func utf8History(_ data: Data) throws -> Data {
+        let prefix = data.prefix(4)
+        guard prefix.count == 4, prefix.contains(0) else { return data }
+        let encoding: String.Encoding
+        if prefix.starts(with: [0, 0]) {
+            encoding = .utf32BigEndian
+        } else if prefix.suffix(2).elementsEqual([0, 0]) {
+            encoding = .utf32LittleEndian
+        } else {
+            encoding = prefix.first == 0 || prefix.first == 0xFE ? .utf16BigEndian : .utf16LittleEndian
+        }
+        guard let text = String(data: data, encoding: encoding), text.data(using: encoding) == data else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid history encoding"))
+        }
+        return Data(text.utf8)
     }
 }
