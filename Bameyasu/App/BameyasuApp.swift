@@ -1,7 +1,9 @@
 import SwiftUI
+import UIKit
 
 @main
 struct BameyasuApp: App {
+    @UIApplicationDelegateAdaptor(CheckPreviewPrivacy.self) private var privacy
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var historyStore = HistoryStore()
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
@@ -25,6 +27,57 @@ struct BameyasuApp: App {
                 historyStore.loadIfNeeded()
             }
             .tint(WorkspaceColor.ember)
+        }
+    }
+}
+
+/// Hide the last assessment and any presented results throughout the live
+/// switcher gesture and the subsequent background snapshot. Preserve the
+/// current navigation stack, measurement lifecycle and focus deadline.
+@MainActor
+final class CheckPreviewPrivacy: NSObject, UIApplicationDelegate {
+    private final class Cover: UILabel {}
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        for name in [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification] {
+            center.addObserver(self, selector: #selector(hideChecks), name: name, object: nil)
+        }
+        center.addObserver(self, selector: #selector(restoreChecks), name: UIScene.didActivateNotification, object: nil)
+    }
+
+    @objc private func hideChecks(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        Self.cover(scene.windows)
+    }
+
+    @objc private func restoreChecks(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        Self.restore(scene.windows)
+    }
+
+    static func cover(_ windows: [UIWindow]) {
+        for window in windows where !window.isHidden && window.windowLevel == .normal {
+            let label = (window.subviews.first { $0 is Cover } as? Cover) ?? Cover()
+            label.text = "Bameyasu"
+            label.font = .preferredFont(forTextStyle: .headline)
+            label.textAlignment = .center
+            label.textColor = .label
+            label.backgroundColor = .systemBackground
+            label.frame = window.bounds
+            label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            label.accessibilityElementsHidden = true
+            label.isUserInteractionEnabled = false
+            window.addSubview(label)
+        }
+    }
+
+    static func restore(_ windows: [UIWindow]) {
+        for window in windows {
+            for label in window.subviews where label is Cover {
+                label.removeFromSuperview()
+            }
         }
     }
 }
