@@ -6,7 +6,26 @@ final class HistoryStore: ObservableObject {
         case ready, unavailable, unrecognizedFormat
     }
 
-    @Published private(set) var assessments: [EnvironmentAssessment] = []
+    /// Earlier versions could save a result twice. Keep every record intact
+    /// and give each visible occurrence its own identity for this session.
+    struct Row: Identifiable {
+        let id = UUID()
+        let assessment: EnvironmentAssessment
+        let hasSufficientCoverage: Bool
+
+        init(_ assessment: EnvironmentAssessment) {
+            self.assessment = assessment
+            hasSufficientCoverage = assessment.hasSufficientCoverage
+        }
+    }
+
+    @Published private(set) var rows: [Row] = []
+    var assessments: [EnvironmentAssessment] { rows.map(\.assessment) }
+
+    var trend: [Row] {
+        Array(rows.lazy.filter(\.hasSufficientCoverage).prefix(14).reversed())
+    }
+
     @Published private(set) var loadState = LoadState.unavailable
 
     var isLoaded: Bool { loadState == .ready }
@@ -41,7 +60,7 @@ final class HistoryStore: ObservableObject {
             needsProtectionUpgrade = true
             upgradeProtectionIfNeeded()
             let saved = try decoder.decode([EnvironmentAssessment].self, from: data)
-            assessments = saved.sorted { $0.measuredAt > $1.measuredAt }
+            rows = saved.sorted { $0.measuredAt > $1.measuredAt }.map(Row.init)
             loadState = .ready
         } catch CocoaError.fileReadNoSuchFile {
             loadState = .ready
@@ -59,19 +78,23 @@ final class HistoryStore: ObservableObject {
         guard isLoaded else { return false }
         // A second tap on the same result must not evict a different check
         // or give two rows the same identity. Never overwrite a conflicting ID.
-        if let existing = assessments.first(where: { $0.id == assessment.id }) {
-            return existing == assessment
+        if let existing = rows.first(where: { $0.assessment.id == assessment.id }) {
+            return existing.assessment == assessment
         }
-        var updated = Array(assessments.prefix(99))
-        updated.insert(assessment, at: 0)
+        var updated = Array(rows.prefix(99))
+        updated.insert(Row(assessment), at: 0)
         return save(updated)
     }
 
-    func delete(at offsets: IndexSet) -> Bool {
-        guard isLoaded, offsets.allSatisfy(assessments.indices.contains) else { return false }
+    func delete(at offsets: IndexSet, from displayedRows: [Row]? = nil) -> Bool {
+        let displayed = displayedRows ?? rows
+        guard isLoaded, offsets.allSatisfy(displayed.indices.contains) else { return false }
         guard !offsets.isEmpty else { return true }
-        var updated = assessments
-        updated.remove(atOffsets: offsets)
+        // A result can be added while the user is interacting with the list.
+        // Delete only the displayed rows and fail if a selection disappeared.
+        let selected = Set(offsets.map { displayed[$0].id })
+        let updated = rows.filter { !selected.contains($0.id) }
+        guard rows.count - updated.count == offsets.count else { return false }
         return save(updated)
     }
 
@@ -90,13 +113,13 @@ final class HistoryStore: ObservableObject {
         }
     }
 
-    private func save(_ updated: [EnvironmentAssessment]) -> Bool {
+    private func save(_ updated: [Row]) -> Bool {
         do {
-            let data = try encoder.encode(updated)
+            let data = try encoder.encode(updated.map(\.assessment))
             try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
             needsProtectionUpgrade = false
-            assessments = updated
+            rows = updated
             return true
         } catch {
             return false

@@ -15,7 +15,7 @@ struct HomeView: View {
 
                         if !history.isLoaded {
                             HistoryUnavailableView()
-                        } else if let latest = history.assessments.first {
+                        } else if let latest = history.rows.first?.assessment {
                             latestCard(latest)
                             if let recommendation = latest.recommendations.first {
                                 recommendationCard(recommendation)

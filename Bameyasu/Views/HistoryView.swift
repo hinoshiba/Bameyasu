@@ -14,13 +14,14 @@ struct HistoryView: View {
                         HistoryUnavailableView()
                             .padding()
                     }
-                } else if history.assessments.isEmpty {
+                } else if history.rows.isEmpty {
                     ContentUnavailableView {
                         Label(L10n.text("まだ記録がありません", "No history yet"), systemImage: "chart.xyaxis.line")
                     } description: {
                         Text(L10n.text("仕事場をチェックすると、改善前後をここで比べられます。", "Run a workspace check to compare before and after."))
                     }
                 } else {
+                    let displayedRows = history.rows
                     List {
                         Section {
                             historyChart
@@ -29,17 +30,18 @@ struct HistoryView: View {
                         }
 
                         Section(L10n.text("すべてのチェック", "All checks")) {
-                            ForEach(history.assessments) { assessment in
+                            ForEach(displayedRows) { row in
+                                let assessment = row.assessment
                                 NavigationLink {
                                     HistoryDetailView(assessment: assessment)
                                 } label: {
                                     HStack(spacing: 13) {
                                         ZStack {
                                             Circle()
-                                                .fill((assessment.hasSufficientCoverage ? WorkspaceColor.score(assessment.score) : Color.secondary).opacity(0.13))
-                                            Text(assessment.hasSufficientCoverage ? "\(assessment.score)" : "—")
+                                                .fill((row.hasSufficientCoverage ? WorkspaceColor.score(assessment.score) : Color.secondary).opacity(0.13))
+                                            Text(row.hasSufficientCoverage ? "\(assessment.score)" : "—")
                                                 .font(.headline.monospacedDigit())
-                                                .foregroundStyle(assessment.hasSufficientCoverage ? WorkspaceColor.score(assessment.score) : Color.secondary)
+                                                .foregroundStyle(row.hasSufficientCoverage ? WorkspaceColor.score(assessment.score) : Color.secondary)
                                         }
                                         .frame(width: 48, height: 48)
 
@@ -55,7 +57,7 @@ struct HistoryView: View {
                                 }
                             }
                             .onDelete { offsets in
-                                deleteFailed = !history.delete(at: offsets)
+                                deleteFailed = !history.delete(at: offsets, from: displayedRows)
                             }
                         }
                     }
@@ -72,7 +74,7 @@ struct HistoryView: View {
     }
 
     private var historyChart: some View {
-        let scored = Array(history.assessments.filter(\.hasSufficientCoverage).prefix(14).reversed())
+        let scored = history.trend
         return VStack(alignment: .leading, spacing: 12) {
             Text(L10n.text("整い度の変化", "Readiness over time"))
                 .font(.headline)
@@ -82,7 +84,8 @@ struct HistoryView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 100, alignment: .center)
             } else {
-                Chart(scored) { assessment in
+                Chart(scored) { row in
+                    let assessment = row.assessment
                     LineMark(
                         x: .value(L10n.text("日時", "Date"), assessment.measuredAt),
                         y: .value(L10n.text("整い度", "Readiness"), assessment.score)
