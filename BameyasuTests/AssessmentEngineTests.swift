@@ -3,6 +3,94 @@ import XCTest
 @testable import Bameyasu
 
 final class AssessmentEngineTests: XCTestCase {
+    func testTapPublishesEveryValidWindowWithoutWaitingForTheMainQueue() throws {
+        for rate in [44_100.0, 48_000.0] {
+            for interleaved in [false, true] {
+                let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate,
+                                                        channels: 2, interleaved: interleaved))
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128))
+                let channels = try XCTUnwrap(buffer.floatChannelData)
+                let run = MeasurementRun(SoundReading.empty)
+                let tap = SoundTap(sampleRate: rate, trim: -4, run: run)
+                let reference = SoundAnalyzer(sampleRate: rate)
+                var window = SoundLevelWindow()
+                run.start()
+                tap.receive(buffer)
+                XCTAssertEqual(run.snapshot, .empty)
+                for index in 0..<125 {
+                    let count = index + 1
+                    buffer.frameLength = AVAudioFrameCount(count)
+                    for frame in 0..<count {
+                        channels[0][frame * buffer.stride] = Float((index + frame) % 37 - 18) / 32
+                        channels[1][frame * buffer.stride] = .nan
+                    }
+                    if index.isMultiple(of: 7) {
+                        let saved = channels[0][0]
+                        channels[0][0] = .infinity
+                        let previous = run.snapshot
+                        tap.receive(buffer)
+                        XCTAssertEqual(run.snapshot, previous)
+                        channels[0][0] = saved
+                    }
+                    let dbfs = try XCTUnwrap(reference.level(in: buffer))
+                    tap.receive(buffer)
+                    XCTAssertEqual(run.snapshot, window.append(dbfs: dbfs, trim: -4))
+                }
+                run.stop()
+                let last = run.snapshot
+                buffer.frameLength = 1
+                channels[0][0] = 0
+                tap.receive(buffer)
+                XCTAssertEqual(run.snapshot, last)
+
+                let fresh = MeasurementRun(SoundReading.empty)
+                fresh.start()
+                SoundTap(sampleRate: rate, trim: 0, run: fresh).receive(buffer)
+                XCTAssertEqual(fresh.snapshot.rawDBFS, -140)
+                XCTAssertEqual(run.snapshot, last)
+            }
+        }
+    }
+
+    func testTapRetainsWindowWhileUIReadsAndRejectsPublicationAfterStop() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1))
+        buffer.frameLength = 1
+        let channel = try XCTUnwrap(buffer.floatChannelData?.pointee)
+        let run = MeasurementRun(SoundReading.empty)
+        let tap = SoundTap(sampleRate: format.sampleRate, trim: 0, run: run)
+        run.start()
+
+        let busy = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            run.record { _ in
+                busy.signal()
+                if resume.wait(timeout: .now() + 5) == .timedOut {
+                    XCTFail("Tap blocked on the snapshot reader")
+                }
+            }
+            done.signal()
+        }
+        XCTAssertEqual(busy.wait(timeout: .now() + 5), .success)
+        channel[0] = 1
+        tap.receive(buffer)
+        resume.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(run.snapshot, .empty)
+
+        channel[0] = 0
+        tap.receive(buffer)
+        var expected = SoundLevelWindow()
+        _ = expected.append(dbfs: 0, trim: 0)
+        XCTAssertEqual(run.snapshot, expected.append(dbfs: -140, trim: 0))
+        run.stop()
+        let last = run.snapshot
+        tap.receive(buffer)
+        XCTAssertEqual(run.snapshot, last)
+    }
+
     func testSoundWindowMatchesReferenceAcrossEvictionsAndClipping() throws {
         var window = SoundLevelWindow()
         var levels: [Double] = []

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 struct SoundReading: Equatable, Sendable {
     var estimatedDBA: Double?
@@ -10,12 +11,12 @@ struct SoundReading: Equatable, Sendable {
 }
 
 @MainActor
-final class SoundMeter: ObservableObject {
-    @Published private(set) var reading = SoundReading.empty
-    @Published private(set) var isRunning = false
+final class SoundMeter {
+    private var run = MeasurementRun(SoundReading.empty)
+    var reading: SoundReading { run.snapshot }
+    var isRunning: Bool { run.isRunning }
 
     private let engine = AVAudioEngine()
-    private var levels = SoundLevelWindow()
     private var starts = SensorStartGate()
 
     private let requestAccess: @MainActor () async -> Bool
@@ -38,8 +39,8 @@ final class SoundMeter: ObservableObject {
         try Task.checkCancellation()
         guard starts.generation == currentGeneration else { throw CancellationError() }
         guard granted else { throw SensorStartError.permissionDenied }
-        reading = .empty
-        levels = SoundLevelWindow()
+        let next = MeasurementRun(SoundReading.empty)
+        run = next
 
         let session = AVAudioSession.sharedInstance()
         do {
@@ -56,26 +57,22 @@ final class SoundMeter: ObservableObject {
                 throw SensorStartError.hardwareUnavailable
             }
 
-            // Only the tap uses this filter. Consume the borrowed channel while
-            // the audio buffer is valid and pass only the scalar to the UI.
-            let analyzer = SoundAnalyzer(sampleRate: format.sampleRate)
+            let tap = SoundTap(sampleRate: format.sampleRate, trim: calibrationTrim, run: next)
             input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2_048, format: format) { [weak self] buffer, _ in
-                guard let dbfs = analyzer.level(in: buffer) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRunning, self.starts.generation == currentGeneration else { return }
-                    self.reading = self.levels.append(dbfs: dbfs, trim: calibrationTrim)
-                }
+            input.installTap(onBus: 0, bufferSize: 2_048, format: format) { @Sendable buffer, _ in
+                tap.receive(buffer)
             }
 
             engine.prepare()
+            next.start()
             do {
                 try engine.start()
             } catch {
+                next.stop()
+                run = MeasurementRun(.empty)
                 input.removeTap(onBus: 0)
                 throw error
             }
-            isRunning = true
         } catch {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             if let sensorError = error as? SensorStartError { throw sensorError }
@@ -86,15 +83,48 @@ final class SoundMeter: ObservableObject {
     func stop() {
         starts.cancel()
         guard isRunning else { return }
+        run.stop()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        isRunning = false
+    }
+}
+
+/// Only a numeric summary crosses from the tap to the countdown. Neither
+/// an audio buffer nor a pending main-actor job outlives a callback.
+struct SoundTap: Sendable {
+    private struct Input {
+        let analyzer: SoundAnalyzer
+        var levels = SoundLevelWindow()
+    }
+
+    private let input: OSAllocatedUnfairLock<Input>
+    private let trim: Double
+    private let run: MeasurementRun<SoundReading>
+
+    init(sampleRate: Double, trim: Double, run: MeasurementRun<SoundReading>) {
+        // The stateful filter is created here and never escapes this lock.
+        input = OSAllocatedUnfairLock(uncheckedState: Input(analyzer: SoundAnalyzer(sampleRate: sampleRate)))
+        self.trim = trim
+        self.run = run
+    }
+
+    func receive(_ buffer: AVAudioPCMBuffer) {
+        // Do not wait on another callback or the UI. If a snapshot is
+        // being read, the next summary still includes this sample.
+        _ = input.withLockIfAvailableUnchecked { input in
+            guard let dbfs = input.analyzer.level(in: buffer) else { return }
+            run.publishIfAvailable(input.levels.append(dbfs: dbfs, trim: trim))
+        }
     }
 }
 
 struct SoundLevelWindow {
     private var samples: [(level: Double, energy: Double)] = []
+
+    init() {
+        samples.reserveCapacity(40)
+    }
 
     mutating func append(dbfs: Double, trim: Double) -> SoundReading {
         // The 100 dB device-dependent reference is not a calibration.
