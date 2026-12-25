@@ -29,6 +29,13 @@ struct MeasurementRun<Window: Sendable>: Sendable {
         }
     }
 
+    /// Nonblocking handoff for audio. Never wait for a snapshot reader.
+    func publishIfAvailable(_ window: Window) {
+        _ = state.withLockIfAvailable { state in
+            if state.running { state.window = window }
+        }
+    }
+
     func stop() {
         state.withLock { $0.running = false }
     }
