@@ -125,8 +125,53 @@ final class SensorLifecycleTests: XCTestCase {
         }
     }
 
+    func testLumaLayoutRequiresRepresentableRowsAndSums() {
+        XCTAssertTrue(LightContrast.supportsLayout(width: 192, height: 144, rowBytes: 256))
+        XCTAssertTrue(LightContrast.supportsLayout(width: 3840, height: 2160, rowBytes: 4096))
+        XCTAssertFalse(LightContrast.supportsLayout(width: 0, height: 1, rowBytes: 1))
+        XCTAssertFalse(LightContrast.supportsLayout(width: 8, height: 0, rowBytes: 8))
+        XCTAssertFalse(LightContrast.supportsLayout(width: 8, height: 8, rowBytes: 7))
+        XCTAssertFalse(LightContrast.supportsLayout(width: 8, height: 2, rowBytes: Int.max))
+        XCTAssertFalse(LightContrast.supportsLayout(width: Int.max / 255 + 1, height: 1, rowBytes: Int.max))
+    }
+
+    func testWhiteAndBlackLumaSamplesDoNotWrapOrIncludeRowPadding() throws {
+        for (width, height) in [(6, 6), (192, 144), (352, 288), (640, 480)] {
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                [kCVPixelBufferBytesPerRowAlignmentKey: 256] as CFDictionary, &buffer
+            ), kCVReturnSuccess)
+            let image = try XCTUnwrap(buffer)
+            for value: UInt8 in [0, 11, 255] {
+                try fillLuma(image, value: value)
+                let expected = Double(value) / max(12, Double(value))
+                XCTAssertEqual(try XCTUnwrap(LightContrast.ratio(pixelBuffer: image)), expected)
+            }
+        }
+    }
+
+    private func fillLuma(_ image: CVPixelBuffer, value: UInt8) throws {
+        let status = CVPixelBufferLockBaseAddress(image, [])
+        XCTAssertEqual(status, kCVReturnSuccess)
+        guard status == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(image, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(image, 0))
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        let width = CVPixelBufferGetWidthOfPlane(image, 0)
+        for y in 0..<CVPixelBufferGetHeightOfPlane(image, 0) {
+            let start = base.advanced(by: y * stride)
+            memset(start, Int32(value), width)
+            memset(start.advanced(by: width), Int32(255 - value), stride - width)
+        }
+    }
+
     func testPaddedLumaRowsAndSmallImagesMatchReference() throws {
-        for (width, height) in [(2, 2), (6, 12), (34, 28), (192, 144), (320, 240), (638, 464)] {
+        let sizes = [
+            (2, 2), (4, 6), (6, 12), (8, 10), (34, 28), (192, 144),
+            (320, 240), (352, 288), (638, 464), (640, 480), (1280, 720), (1920, 1080)
+        ]
+        for (width, height) in sizes {
             var buffer: CVPixelBuffer?
             let result = CVPixelBufferCreate(
                 kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
