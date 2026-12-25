@@ -1,6 +1,67 @@
 import AVFoundation
+import CoreFoundation
 import Foundation
 import os
+
+struct SoundCalibration: Equatable, Sendable {
+    static let trimKey = "soundCalibrationTrim"
+    static let confirmationKey = "soundCalibrationConfirmed"
+    static let trimRange = -20.0...20.0
+
+    var trim: Double
+    var isConfirmed: Bool
+
+    init(defaults: UserDefaults) {
+        // A missing trim is the original zero setting. A malformed one must
+        // not turn into a confirmed reading through UserDefaults coercion.
+        if let raw = defaults.object(forKey: Self.trimKey) {
+            guard let number = raw as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  Self.trimRange.contains(number.doubleValue) else {
+                trim = 0
+                isConfirmed = false
+                return
+            }
+            trim = number.doubleValue
+        } else {
+            trim = 0
+        }
+        let flag = defaults.object(forKey: Self.confirmationKey) as? NSNumber
+        isConfirmed = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+    }
+
+    // Only persist explicit edits. Defaults can coalesce equal numbers and
+    // booleans, so remove a mismatched type before replacing it (1 == true).
+    func save(to defaults: UserDefaults) {
+        guard Self.trimRange.contains(trim) else { return }
+        if let flag = defaults.object(forKey: Self.confirmationKey) as? NSNumber,
+           CFGetTypeID(flag) != CFBooleanGetTypeID() {
+            defaults.removeObject(forKey: Self.confirmationKey)
+        }
+        if !isConfirmed { defaults.set(false, forKey: Self.confirmationKey) }
+        if let number = defaults.object(forKey: Self.trimKey) as? NSNumber,
+           CFGetTypeID(number) == CFBooleanGetTypeID() {
+            defaults.removeObject(forKey: Self.trimKey)
+        }
+        defaults.set(trim, forKey: Self.trimKey)
+        if isConfirmed { defaults.set(true, forKey: Self.confirmationKey) }
+    }
+
+    mutating func reset(in defaults: UserDefaults) {
+        // A bad stored value can already look like zero/off in the UI.
+        // Reset must clear it even if no onChange callback will run.
+        defaults.removeObject(forKey: Self.confirmationKey)
+        defaults.removeObject(forKey: Self.trimKey)
+        trim = 0
+        isConfirmed = false
+    }
+
+    // The tap used this snapshot for every sample, even if the settings
+    // changed while permission or the countdown was pending.
+    func isStillConfirmed(in defaults: UserDefaults) -> Bool {
+        isConfirmed && self == Self(defaults: defaults)
+    }
+}
 
 struct SoundReading: Equatable, Sendable {
     var estimatedDBA: Double?

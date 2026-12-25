@@ -145,8 +145,8 @@ final class ScanCoordinator: ObservableObject {
                 }
             case .noise:
                 let defaults = UserDefaults.standard
-                let trim = defaults.double(forKey: "soundCalibrationTrim")
-                try await soundMeter.start(calibrationTrim: trim)
+                let calibration = SoundCalibration(defaults: defaults)
+                try await soundMeter.start(calibrationTrim: calibration.trim)
                 try await countDown()
                 try Task.checkCancellation()
                 let reading = soundMeter.reading
@@ -154,7 +154,7 @@ final class ScanCoordinator: ObservableObject {
                 if let decibels = reading.estimatedDBA {
                     results.append(AssessmentEngine.noiseResult(
                         decibels: decibels,
-                        isCalibrated: defaults.bool(forKey: "soundCalibrationConfirmed")
+                        isCalibrated: calibration.isStillConfirmed(in: defaults)
                     ))
                 } else {
                     results.append(AssessmentEngine.unavailable(
