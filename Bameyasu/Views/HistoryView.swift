@@ -32,8 +32,9 @@ struct HistoryView: View {
                         Section(L10n.text("すべてのチェック", "All checks")) {
                             ForEach(displayedRows) { row in
                                 let assessment = row.assessment
+                                let selection = row.id
                                 NavigationLink {
-                                    HistoryDetailView(assessment: assessment)
+                                    HistoryDetailView(selection: selection)
                                 } label: {
                                     HStack(spacing: 13) {
                                         ZStack {
@@ -112,27 +113,36 @@ struct HistoryView: View {
 }
 
 private struct HistoryDetailView: View {
-    let assessment: EnvironmentAssessment
+    @EnvironmentObject private var history: HistoryStore
+    let selection: HistoryStore.Row.ID
 
     var body: some View {
         ZStack {
             WorkspaceBackground()
             ScrollView {
-                VStack(spacing: 18) {
-                    if assessment.hasSufficientCoverage {
-                        ScoreOrb(score: assessment.score, diameter: 148)
-                    } else {
-                        InsufficientCoverageOrb(diameter: 148)
+                if !history.isLoaded {
+                    HistoryUnavailableView().padding()
+                } else if let assessment = history.assessment(for: selection) {
+                    VStack(spacing: 18) {
+                        if assessment.hasSufficientCoverage {
+                            ScoreOrb(score: assessment.score, diameter: 148)
+                        } else {
+                            InsufficientCoverageOrb(diameter: 148)
+                        }
+                        Text(assessment.measuredAt, format: .dateTime.year().month().day().hour().minute())
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        ForEach(assessment.metrics) { MetricCard(metric: $0) }
+                        Text(L10n.formatted("評価アルゴリズム v%@", "Scoring algorithm v%@", assessment.algorithmVersion))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
-                    Text(assessment.measuredAt, format: .dateTime.year().month().day().hour().minute())
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    ForEach(assessment.metrics) { MetricCard(metric: $0) }
-                    Text(L10n.formatted("評価アルゴリズム v%@", "Scoring algorithm v%@", assessment.algorithmVersion))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    .padding(20)
+                } else {
+                    ContentUnavailableView {
+                        Label(L10n.text("この記録はありません", "This check is no longer available"), systemImage: "clock")
+                    }
                 }
-                .padding(20)
             }
         }
         .navigationTitle(L10n.text("チェック結果", "Check result"))
