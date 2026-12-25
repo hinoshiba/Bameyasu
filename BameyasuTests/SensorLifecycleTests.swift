@@ -3,6 +3,85 @@ import XCTest
 @testable import Bameyasu
 
 final class SensorLifecycleTests: XCTestCase {
+    func testStoppedRunsIgnoreLateSamplesWhileTheNextRunKeepsItsOwnReading() {
+        let first = MeasurementRun(LightWindow())
+        let firstCallback = first
+        firstCallback.record { $0.record(lux: 10, contrast: 1) }
+        XCTAssertEqual(first.snapshot.reading, .empty)
+        first.start()
+        firstCallback.record { $0.record(lux: 400, contrast: 2) }
+        XCTAssertEqual(first.snapshot.reading.estimatedLux, 400)
+        first.stop()
+
+        let second = MeasurementRun(LightWindow())
+        second.start()
+        second.record { $0.record(lux: 700, contrast: 3) }
+        firstCallback.record { $0.record(lux: 20, contrast: 5) }
+        XCTAssertFalse(first.isRunning)
+        XCTAssertEqual(first.snapshot.reading, LightReading(estimatedLux: 400, contrastRatio: 2, isStable: false))
+        XCTAssertEqual(second.snapshot.reading, LightReading(estimatedLux: 700, contrastRatio: 3, isStable: false))
+    }
+
+    func testConcurrentCallbacksAndReadsObserveTheSameRunBoundary() {
+        let run = MeasurementRun(0)
+        run.start()
+        DispatchQueue.concurrentPerform(iterations: 1_000) { _ in
+            run.record { $0 += 1 }
+            _ = run.snapshot
+        }
+        XCTAssertEqual(run.snapshot, 1_000)
+        run.stop()
+        DispatchQueue.concurrentPerform(iterations: 100) { _ in run.record { $0 += 1 } }
+        XCTAssertEqual(run.snapshot, 1_000)
+    }
+
+    func testCameraAveragesAndStabilityMatchEveryWindowWithoutMainQueueDelivery() {
+        let run = MeasurementRun(LightWindow())
+        run.start()
+        var lux: [Double] = []
+        for index in 0..<300 {
+            let value = index % 39 == 30 ? 1_500.0 : 375.0 + Double(index % 8)
+            let contrast = 1 + Double(index % 4)
+            run.record { $0.record(lux: value, contrast: contrast) }
+            lux.append(value)
+            let recent = lux.suffix(20)
+            let average = recent.reduce(0, +) / Double(recent.count)
+            let spread = recent.reduce(0) { $0 + abs($1 - average) } / Double(recent.count)
+            XCTAssertEqual(run.snapshot.reading, LightReading(
+                estimatedLux: average,
+                contrastRatio: contrast,
+                isStable: recent.count >= 8 && spread / max(average, 1) < 0.15
+            ))
+        }
+    }
+
+    func testInvalidExposureAndMotionDoNotPoisonLaterReadings() throws {
+        for invalid in [Double.nan, .infinity, -.infinity, 0, -1] {
+            XCTAssertNil(LightWindow.estimate(seconds: invalid, iso: 100, aperture: 2))
+            XCTAssertNil(LightWindow.estimate(seconds: 0.01, iso: invalid, aperture: 2))
+            XCTAssertNil(LightWindow.estimate(seconds: 0.01, iso: 100, aperture: invalid))
+        }
+        let lux = try XCTUnwrap(LightWindow.estimate(seconds: 0.01, iso: 100, aperture: 2))
+        XCTAssertEqual(lux, 1_000, accuracy: 1e-8)
+        var light = LightWindow()
+        light.record(lux: .nan, contrast: 2)
+        light.record(lux: 120, contrast: .infinity)
+        XCTAssertEqual(light.reading, .empty)
+        light.record(lux: 120, contrast: 2)
+        XCTAssertEqual(light.reading.estimatedLux, 120)
+
+        var motion = MotionWindow()
+        motion.record(x: .infinity, y: 0, z: 0, gravityZ: 1)
+        motion.record(x: 1, y: 0, z: 0, gravityZ: .nan)
+        motion.record(x: .greatestFiniteMagnitude, y: 0, z: 0, gravityZ: 0)
+        XCTAssertEqual(motion.reading, .empty)
+        motion.record(x: 0.125, y: 0, z: 0, gravityZ: -1.01)
+        XCTAssertEqual(motion.reading, MotionReading(vibrationRMS: 0.125, tiltDegrees: 0))
+        motion.record(x: 0, y: .nan, z: 0, gravityZ: 1)
+        motion.record(x: 0, y: 0, z: 0.25, gravityZ: 0)
+        XCTAssertEqual(motion.reading, MotionReading(vibrationRMS: sqrt((0.015625 + 0.0625) / 2), tiltDegrees: 90))
+    }
+
     func testMeasurementTicksStayAnchoredDespiteLateWakeups() {
         let start = ContinuousClock.now
         for seconds in [10, 15, 8] {
@@ -94,6 +173,59 @@ final class SensorLifecycleTests: XCTestCase {
             }
         }
         return try XCTUnwrap(averages.max()) / max(12, XCTUnwrap(averages.min()))
+    }
+
+    @MainActor
+    func testDuplicateStartsCannotReplaceTheActivePermissionRequest() async throws {
+        for useCamera in [true, false] {
+            let requested = expectation(description: "pending permission")
+            let permission = PendingPermission(notifications: [requested])
+            var requests = 0
+            let access: @MainActor () async -> Bool = {
+                requests += 1
+                guard requests == 1 else { return false }
+                return await permission.request()
+            }
+            let camera = LightMeter(requestAccess: access)
+            let microphone = SoundMeter(requestAccess: access)
+            let start: @MainActor () async throws -> Void = {
+                if useCamera {
+                    try await camera.start()
+                } else {
+                    try await microphone.start(calibrationTrim: 0)
+                }
+            }
+            let first = Task { try await start() }
+            await fulfillment(of: [requested], timeout: 3)
+            do {
+                try await start()
+                XCTFail("A duplicate start must not open a second session")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            XCTAssertEqual(requests, 1)
+            try permission.resolveFirst(granted: false)
+            do {
+                try await first.value
+                XCTFail("The first request was denied")
+            } catch {
+                XCTAssertEqual(error as? SensorStartError, .permissionDenied)
+            }
+            XCTAssertFalse(camera.isRunning)
+            XCTAssertFalse(microphone.isRunning)
+        }
+    }
+
+    func testStaleStartCannotReleaseTheRetryGate() throws {
+        var starts = SensorStartGate()
+        let prior = try starts.begin()
+        starts.cancel()
+        let current = try starts.begin()
+        starts.finish(prior)
+        XCTAssertThrowsError(try starts.begin())
+        XCTAssertEqual(starts.generation, current)
+        starts.finish(current)
+        XCTAssertNotEqual(try starts.begin(), current)
     }
 
     @MainActor

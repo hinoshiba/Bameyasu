@@ -29,13 +29,13 @@ enum SensorStartError: LocalizedError {
 }
 
 @MainActor
-final class LightMeter: ObservableObject {
-    @Published private(set) var reading = LightReading.empty
-    @Published private(set) var isRunning = false
+final class LightMeter {
+    private var run = MeasurementRun(LightWindow())
+    var reading: LightReading { run.snapshot.reading }
+    var isRunning: Bool { run.isRunning }
 
     private let session = CameraSession()
-    private var generation: UInt64 = 0
-    private var recentLux: [Double] = []
+    private var starts = SensorStartGate()
     private let requestAccess: @MainActor () async -> Bool
 
     init(requestAccess: @escaping @MainActor () async -> Bool = {
@@ -50,43 +50,53 @@ final class LightMeter: ObservableObject {
 
     func start() async throws {
         guard !isRunning else { return }
-        try Task.checkCancellation()
-        generation &+= 1
-        let current = generation
+        let current = try starts.begin()
+        defer { starts.finish(current) }
         let granted = await requestAccess()
         try Task.checkCancellation()
-        guard generation == current else { throw CancellationError() }
+        guard starts.generation == current else { throw CancellationError() }
         guard granted else { throw SensorStartError.permissionDenied }
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw SensorStartError.hardwareUnavailable
         }
 
-        reading = .empty
-        recentLux.removeAll(keepingCapacity: true)
-
-        // Each run has its own receiver. Even a late callback already queued on
-        // the main actor cannot publish a reading from a previous measurement.
-        let didStart = await session.start(device: device) { [weak self] contrast in
-            guard let self, self.isRunning, self.generation == current,
-                  let lux = Self.estimatedLux(device: device) else { return }
-            self.record(lux: lux, contrast: contrast)
+        let next = MeasurementRun(LightWindow())
+        run = next
+        // Read the exposure on the sample queue alongside the contrast.
+        // Late callbacks retain only their original run, never a newer one.
+        let didStart = await session.start(device: device) { contrast in
+            guard let lux = Self.estimatedLux(device: device) else { return }
+            next.record { $0.record(lux: lux, contrast: contrast) }
         }
-        guard generation == current else { throw CancellationError() }
+        guard starts.generation == current else { throw CancellationError() }
         if Task.isCancelled {
             stop()
             throw CancellationError()
         }
         guard didStart else { throw SensorStartError.configurationFailed }
-        isRunning = true
+        next.start()
     }
 
     func stop() {
-        generation &+= 1
-        isRunning = false
+        starts.cancel()
+        run.stop()
         session.stop()
     }
 
-    private func record(lux: Double, contrast: Double) {
+    private nonisolated static func estimatedLux(device: AVCaptureDevice) -> Double? {
+        let seconds = CMTimeGetSeconds(device.exposureDuration)
+        let iso = Double(device.iso)
+        let aperture = Double(device.lensAperture)
+        return LightWindow.estimate(seconds: seconds, iso: iso, aperture: aperture)
+    }
+}
+
+struct LightWindow: Sendable {
+    private(set) var reading = LightReading.empty
+    private var recentLux: [Double] = []
+
+    mutating func record(lux: Double, contrast: Double) {
+        guard lux.isFinite, (1...200_000).contains(lux), contrast.isFinite, contrast >= 0 else { return }
         recentLux.append(lux)
         if recentLux.count > 20 { recentLux.removeFirst() }
         let average = recentLux.reduce(0, +) / Double(recentLux.count)
@@ -98,15 +108,14 @@ final class LightMeter: ObservableObject {
         )
     }
 
-    private static func estimatedLux(device: AVCaptureDevice) -> Double? {
-        let seconds = CMTimeGetSeconds(device.exposureDuration)
-        let iso = Double(device.iso)
-        let aperture = Double(device.lensAperture)
-        guard seconds.isFinite, seconds > 0, iso > 0, aperture > 0 else { return nil }
+    static func estimate(seconds: Double, iso: Double, aperture: Double) -> Double? {
+        guard seconds.isFinite, seconds > 0, iso.isFinite, iso > 0,
+              aperture.isFinite, aperture > 0 else { return nil }
 
         // Reflected-light exposure estimate. The 2.5 constant follows the common
         // EV100-to-illuminance approximation and is not a calibrated lux reading.
         let ev100 = log2((aperture * aperture) / seconds) - log2(iso / 100)
+        guard ev100.isFinite else { return nil }
         return min(200_000, max(1, 2.5 * pow(2, ev100)))
     }
 }
@@ -125,7 +134,7 @@ private final class CameraSession: @unchecked Sendable {
     @MainActor
     func start(
         device: AVCaptureDevice,
-        receive: @escaping @MainActor @Sendable (Double) -> Void
+        receive: @escaping @Sendable (Double) -> Void
     ) async -> Bool {
         await withCheckedContinuation { continuation in
             sessionQueue.async { [self] in
@@ -194,9 +203,9 @@ private final class CameraSession: @unchecked Sendable {
 }
 
 private final class LightSampleReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    private let receive: @MainActor @Sendable (Double) -> Void
+    private let receive: @Sendable (Double) -> Void
 
-    init(receive: @escaping @MainActor @Sendable (Double) -> Void) {
+    init(receive: @escaping @Sendable (Double) -> Void) {
         self.receive = receive
     }
 
@@ -207,7 +216,7 @@ private final class LightSampleReceiver: NSObject, AVCaptureVideoDataOutputSampl
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let contrast = LightContrast.ratio(pixelBuffer: pixelBuffer) else { return }
-        Task { @MainActor [receive] in receive(contrast) }
+        receive(contrast)
     }
 }
 
