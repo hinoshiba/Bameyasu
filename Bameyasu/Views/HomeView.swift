@@ -261,10 +261,11 @@ private struct FocusTimerCard: View {
         // inactive or the deadline changes. An idle card needs no ticking timer.
         .task(id: scenePhase == .active ? countdown.deadline : nil) {
             guard scenePhase == .active, let deadline = countdown.deadline else { return }
+            let clock = ContinuousClock()
             while !Task.isCancelled, countdown.deadline == deadline {
-                guard let delay = countdown.refresh(at: .now) else { return }
+                guard let nextTick = countdown.refresh(at: clock.now) else { return }
                 do {
-                    try await Task.sleep(for: .seconds(delay))
+                    try await clock.sleep(until: nextTick)
                 } catch {
                     return
                 }
