@@ -25,7 +25,7 @@ struct MetricCard: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(metric.valueLabel)
                         .font(.headline.monospacedDigit())
-                    if let score = metric.score {
+                    if let score = metric.usableScore {
                         Label("\(score)", systemImage: statusIcon(score))
                             .font(.caption.weight(.bold))
                             .foregroundStyle(WorkspaceColor.score(score))
@@ -47,7 +47,7 @@ struct MetricCard: View {
     }
 
     private var color: Color {
-        guard let score = metric.score else { return .secondary }
+        guard let score = metric.usableScore else { return .secondary }
         return WorkspaceColor.score(score)
     }
 
