@@ -2,52 +2,52 @@ import XCTest
 @testable import Bameyasu
 
 final class FocusCountdownTests: XCTestCase {
-    private let start = Date(timeIntervalSinceReferenceDate: 820_000_000)
+    private let start = ContinuousClock.now
 
     func testTimerHasAFullFirstSecondAndResetsAtDeadline() {
         var timer = FocusCountdown()
         XCTAssertFalse(timer.isRunning)
         XCTAssertEqual(timer.label, "50:00")
         timer.toggle(at: start)
-        XCTAssertEqual(timer.deadline, start.addingTimeInterval(3_000))
+        XCTAssertEqual(timer.deadline, start.advanced(by: .seconds(3_000)))
         for elapsed in 0..<3_000 {
-            timer.refresh(at: start.addingTimeInterval(Double(elapsed) + 0.98))
+            timer.refresh(at: start.advanced(by: .milliseconds(elapsed * 1_000 + 980)))
             XCTAssertEqual(timer.secondsRemaining, 3_000 - elapsed)
             XCTAssertTrue((0...1).contains(timer.fraction))
             XCTAssertTrue(timer.isRunning)
         }
         XCTAssertEqual(timer.label, "00:01")
-        timer.refresh(at: start.addingTimeInterval(3_000))
+        timer.refresh(at: start.advanced(by: .seconds(3_000)))
         XCTAssertNil(timer.deadline)
         XCTAssertEqual(timer.label, "50:00")
         XCTAssertEqual(timer.fraction, 1)
     }
 
-    func testResumeUsesWallTimeAndStopRestoresAFreshInterval() {
+    func testResumeUsesElapsedTimeAndStopRestoresAFreshInterval() {
         var timer = FocusCountdown()
         timer.toggle(at: start)
-        timer.refresh(at: start.addingTimeInterval(1_732.2))
+        timer.refresh(at: start.advanced(by: .seconds(1_732.2)))
         XCTAssertEqual(timer.label, "21:08")
-        timer.toggle(at: start.addingTimeInterval(1_733))
-        timer.refresh(at: start.addingTimeInterval(1_800))
+        timer.toggle(at: start.advanced(by: .seconds(1_733)))
+        timer.refresh(at: start.advanced(by: .seconds(1_800)))
         XCTAssertFalse(timer.isRunning)
         XCTAssertEqual(timer.label, "50:00")
 
-        timer.toggle(at: start.addingTimeInterval(2_000))
-        timer.refresh(at: start.addingTimeInterval(3_000))
+        timer.toggle(at: start.advanced(by: .seconds(2_000)))
+        timer.refresh(at: start.advanced(by: .seconds(3_000)))
         XCTAssertEqual(timer.label, "33:20")
-        timer.refresh(at: start.addingTimeInterval(7_200))
+        timer.refresh(at: start.advanced(by: .seconds(7_200)))
         XCTAssertFalse(timer.isRunning)
         XCTAssertEqual(timer.label, "50:00")
     }
 
-    func testBackwardClockChangeKeepsTheRingAndLabelInRange() {
+    func testEarlierInstantKeepsTheRingAndLabelInRange() {
         var timer = FocusCountdown()
         timer.toggle(at: start)
-        timer.refresh(at: start.addingTimeInterval(-600))
+        timer.refresh(at: start.advanced(by: .seconds(-600)))
         XCTAssertEqual(timer.label, "50:00")
         XCTAssertEqual(timer.fraction, 1)
-        timer.refresh(at: start.addingTimeInterval(1))
+        timer.refresh(at: start.advanced(by: .seconds(1)))
         XCTAssertEqual(timer.label, "49:59")
     }
 
@@ -55,30 +55,47 @@ final class FocusCountdownTests: XCTestCase {
         var timer = FocusCountdown()
         XCTAssertNil(timer.refresh(at: start))
         timer.toggle(at: start)
-        XCTAssertEqual(timer.refresh(at: start), 1)
+        XCTAssertEqual(timer.refresh(at: start), start.advanced(by: .seconds(1)))
         for second in 0..<FocusCountdown.duration {
-            let late = Double(second % 8 + 1) / 16
-            let now = start.addingTimeInterval(Double(second) + late)
-            let delay = try XCTUnwrap(timer.refresh(at: now))
+            let late = Duration.milliseconds((second % 8 + 1) * 75)
+            let now = start.advanced(by: .seconds(second) + late)
+            let tick = try XCTUnwrap(timer.refresh(at: now))
             XCTAssertEqual(timer.secondsRemaining, FocusCountdown.duration - second)
-            XCTAssertEqual(now.addingTimeInterval(delay), start.addingTimeInterval(Double(second + 1)))
+            XCTAssertEqual(tick, start.advanced(by: .seconds(second + 1)))
         }
-        XCTAssertNil(timer.refresh(at: start.addingTimeInterval(3_000)))
+        XCTAssertNil(timer.refresh(at: start.advanced(by: .seconds(3_000))))
         XCTAssertEqual(timer.label, "50:00")
     }
 
-    func testRefreshSkipsMissedSecondsAfterReturningAndBoundsClockCorrections() throws {
+    func testRefreshAfterInactivePeriodRejoinsTheOriginalDeadline() throws {
         var timer = FocusCountdown()
         timer.toggle(at: start)
-        XCTAssertEqual(timer.refresh(at: start.addingTimeInterval(-3_600)), 1)
-        for elapsed in [12.8, 35.125, 1_732.9999, 2_999.99] {
-            let delay = try XCTUnwrap(timer.refresh(at: start.addingTimeInterval(elapsed)))
-            XCTAssertGreaterThan(delay, 0)
-            XCTAssertLessThanOrEqual(delay, 1)
-            XCTAssertEqual(elapsed + delay, floor(elapsed) + 1, accuracy: 0.000_001)
+        for elapsed in [12_800, 35_125, 1_732_999, 2_999_990] {
+            let now = start.advanced(by: .milliseconds(elapsed))
+            let tick = try XCTUnwrap(timer.refresh(at: now))
+            XCTAssertGreaterThan(tick, now)
+            XCTAssertLessThanOrEqual(now.duration(to: tick), .seconds(1))
+            XCTAssertEqual(tick, start.advanced(by: .seconds(elapsed / 1_000 + 1)))
         }
-        timer.toggle(at: start.addingTimeInterval(2_999.995))
-        XCTAssertNil(timer.refresh(at: start.addingTimeInterval(3_000)))
+        timer.toggle(at: start.advanced(by: .milliseconds(2_999_995)))
+        XCTAssertNil(timer.refresh(at: start.advanced(by: .seconds(3_000))))
         XCTAssertEqual(timer.label, "50:00")
+    }
+
+    func testEverySecondBoundaryIncludesTheLastNanosecond() {
+        var timer = FocusCountdown()
+        timer.toggle(at: start)
+        for second in 1...FocusCountdown.duration {
+            let boundary = start.advanced(by: .seconds(second))
+            XCTAssertEqual(timer.refresh(at: boundary.advanced(by: .nanoseconds(-1))), boundary)
+            XCTAssertEqual(timer.secondsRemaining, FocusCountdown.duration - second + 1)
+            timer.refresh(at: boundary)
+            if second < FocusCountdown.duration {
+                XCTAssertEqual(timer.secondsRemaining, FocusCountdown.duration - second)
+            } else {
+                XCTAssertFalse(timer.isRunning)
+                XCTAssertEqual(timer.label, "50:00")
+            }
+        }
     }
 }

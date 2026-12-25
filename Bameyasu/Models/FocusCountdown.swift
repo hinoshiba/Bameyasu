@@ -3,7 +3,7 @@ import Foundation
 struct FocusCountdown {
     static let duration = 50 * 60
 
-    private(set) var deadline: Date?
+    private(set) var deadline: ContinuousClock.Instant?
     private(set) var secondsRemaining = duration
 
     var isRunning: Bool { deadline != nil }
@@ -13,29 +13,25 @@ struct FocusCountdown {
         String(format: "%02d:%02d", secondsRemaining / 60, secondsRemaining % 60)
     }
 
-    mutating func toggle(at now: Date) {
+    mutating func toggle(at now: ContinuousClock.Instant) {
         if isRunning {
             self = FocusCountdown()
         } else {
-            deadline = now.addingTimeInterval(TimeInterval(Self.duration))
+            deadline = now.advanced(by: .seconds(Self.duration))
         }
     }
 
-    /// Returns the delay until the displayed second changes, or nil when idle.
+    /// Measure elapsed time, including sleep, independently of changes to
+    /// the system date. Wake on the original boundaries even after a late tick.
     @discardableResult
-    mutating func refresh(at now: Date) -> TimeInterval? {
+    mutating func refresh(at now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
         guard let deadline else { return nil }
-        let interval = deadline.timeIntervalSince(now)
-        guard interval > 0 else {
+        guard now < deadline else {
             self = FocusCountdown()
             return nil
         }
-        // A delayed wake-up or a period offscreen must not extend the timer.
-        // Keep the ring within bounds if the wall clock moves backwards.
-        secondsRemaining = Int(min(interval, TimeInterval(Self.duration)).rounded(.up))
-
-        // Rejoin the original second boundaries after a late wake or resume.
-        // If the clock moved backwards, still check for corrections once a second.
-        return min(1, interval - Double(secondsRemaining - 1))
+        let remaining = min(now.duration(to: deadline), .seconds(Self.duration)).components
+        secondsRemaining = Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0)
+        return deadline.advanced(by: .seconds(1 - secondsRemaining))
     }
 }
